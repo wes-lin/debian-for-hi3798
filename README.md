@@ -33,12 +33,12 @@ SDK 仅提供已构建的 4.4 内核、模块、工具和板级镜像；Debian �
 在本工程执行（主机需要 Python 3、e2fsprogs 和 kmod）：
 
 ```bash
-HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-2" \
+HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-4.4" \
 HISTB_WORK_ROOT="$HOME/histb" \
 bash ./build.sh
 ```
 
-两项路径默认分别为本工程同级的 `HiSTBLinuxV100R005C00SPC060-2` 和本工程父目录。
+两项路径默认分别为本工程同级的 `HiSTBLinuxV100R005C00SPC060-4.4` 和本工程父目录。
 提取树不存在时自动从基础镜像提取，SDK 的 `mkbootargs` 工具路径由脚本设置。
 SDK 内仍可运行 `python3 scripts/manage-44-images.py build debian`，它调用此入口。
 

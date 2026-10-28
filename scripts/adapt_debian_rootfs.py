@@ -20,7 +20,7 @@ from slim_debian_data import plan as slim_plan, apply_tree as slim_tree, zero_fr
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-SDK = Path(os.environ.get("HISTB_SDK_ROOT", PROJECT.parent / "HiSTBLinuxV100R005C00SPC060-2")).resolve()
+SDK = Path(os.environ.get("HISTB_SDK_ROOT", PROJECT.parent / "HiSTBLinuxV100R005C00SPC060-4.4")).resolve()
 WORK_ROOT = Path(os.environ.get("HISTB_WORK_ROOT", PROJECT.parent)).resolve()
 BOARD = SDK / "out/hi3798mv200/hi3798mv2dmo"
 KERNEL = BOARD / "obj64/source/kernel/linux-4.4.y"
