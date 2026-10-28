@@ -1,0 +1,10 @@
+[Unit]
+Description=Discover removable SD and USB filesystems at startup
+After=systemd-udev-trigger.service local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/removable-media scan
+
+[Install]
+WantedBy=multi-user.target

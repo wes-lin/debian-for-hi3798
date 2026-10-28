@@ -1,0 +1,58 @@
+#!/bin/bash
+# Configure a Docker data volume after it has been mounted and Docker stopped.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+fail() { echo "configure-docker-media: $*" >&2; exit 1; }
+action=${1:-configure}
+uuid=${2:-}
+[[ "$uuid" =~ ^[A-Za-z0-9][A-Za-z0-9-]+$ ]] || fail 'Usage: configure-docker-media {configure|check} UUID'
+where="/mnt/media/$uuid"
+if [[ "$action" == check ]]; then
+    [[ $(findmnt -rn -M "$where" -o UUID) == "$uuid" ]] || fail 'Required Docker volume is not mounted'
+    [[ -L /var/lib/docker && $(readlink -f /var/lib/docker) == "$where/docker" && -d "$where/docker" ]] || fail 'Docker data link does not match required volume'
+    exit 0
+fi
+[[ "$action" == configure && $EUID == 0 ]] || fail 'Configuration requires root'
+if systemctl is-active --quiet docker.service || systemctl is-active --quiet docker.socket; then
+    fail 'Stop docker.service and docker.socket before configuring storage'
+fi
+[[ $(findmnt -rn -M "$where" -o UUID) == "$uuid" ]] || fail 'Mount the requested volume first'
+[[ $(findmnt -rn -M "$where" -o FSTYPE) == ext4 ]] || fail 'Docker storage requires ext4 on this device'
+[[ -d "$where/docker" ]] || fail 'Existing Docker data directory is missing'
+[[ -L /var/lib/docker ]] || fail 'Expected /var/lib/docker to be a symlink; refusing to replace a real directory'
+unit=$(systemd-escape --path --suffix=mount "$where")
+device=$(systemd-escape --path --suffix=device "/dev/disk/by-uuid/$uuid")
+mkdir -p /etc/systemd/system/docker.service.d
+cat > "/etc/systemd/system/$unit" <<UNIT
+[Unit]
+Description=Docker TF storage ($uuid)
+BindsTo=$device
+After=$device
+Wants=docker.service
+Before=docker.service
+
+[Mount]
+What=/dev/disk/by-uuid/$uuid
+Where=$where
+Type=ext4
+Options=defaults,noatime
+TimeoutSec=20
+UNIT
+cat > /etc/systemd/system/docker.service.d/20-removable-media.conf <<UNIT
+[Unit]
+BindsTo=$unit
+After=$unit
+
+[Service]
+ExecStartPre=/usr/local/sbin/configure-docker-media check $uuid
+UNIT
+map=/etc/removable-media.mounts
+[[ -f "$map" ]] || touch "$map"
+awk -v uuid="$uuid" '$1 != uuid' "$map" > "$map.tmp"
+printf '%s %s\n' "$uuid" "$unit" >> "$map.tmp"
+chmod 644 "$map.tmp"
+mv "$map.tmp" "$map"
+ln -s "$where/docker" /var/lib/docker.next
+mv -Tf /var/lib/docker.next /var/lib/docker
+systemctl daemon-reload
+echo "Docker now requires $unit; data link is $where/docker"

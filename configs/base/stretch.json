@@ -1,0 +1,16 @@
+{
+  "suite": "stretch",
+  "architecture": "arm64",
+  "hostname": "hi3798mv200",
+  "timezone": "Asia/Shanghai",
+  "locale": "C.UTF-8",
+  "mirror": "http://archive.debian.org/debian",
+  "security_mirror": "http://archive.debian.org/debian-security",
+  "packages": [
+    "systemd-sysv", "udev", "dbus", "libpam-systemd", "openssh-server",
+    "openssh-sftp-server", "ifupdown", "isc-dhcp-client", "netbase",
+    "iproute2", "iputils-ping", "kmod", "e2fsprogs",
+    "util-linux", "procps", "tzdata", "ca-certificates",
+    "wget", "nano", "vim-tiny", "rsyslog"
+  ]
+}

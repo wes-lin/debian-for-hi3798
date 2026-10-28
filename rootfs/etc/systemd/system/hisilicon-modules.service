@@ -1,0 +1,18 @@
+[Unit]
+Description=Hi3798MV200 multimedia drivers and HDMI console
+DefaultDependencies=no
+Wants=systemd-udev-trigger.service
+After=systemd-udevd.service systemd-udev-trigger.service systemd-remount-fs.service
+Before=sysinit.target getty.target
+ConditionPathExists=/lib/modules/4.4.35_hi3798mv2x/modules.dep
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hisilicon-load-modules
+RemainAfterExit=yes
+TimeoutStartSec=180
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=sysinit.target

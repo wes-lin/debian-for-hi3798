@@ -1,0 +1,15 @@
+ethaddr=7c:52:59:72:c7:d1
+bootcmd=usb start; if fatload usb 0:1 0x1FFFFC0 HIKERNEL.BIN; then setenv bootargs ${bootargs_usb}; bootm 0x1FFFFC0; fi; setenv bootargs ${bootargs_emmc}; mmc read 0 0x1FFFFC0 0x7000 0x10000; bootm 0x1FFFFC0
+bootargs=console=ttyAMA0,115200 console=tty0 root=/dev/mmcblk0p7 rootfstype=ext4 rootwait blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),-(rootfs)
+bootargs_emmc=console=ttyAMA0,115200 console=tty0 root=/dev/mmcblk0p7 rootfstype=ext4 rootwait blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),-(rootfs)
+bootargs_usb=console=ttyAMA0,115200 console=tty0 root=/dev/sda2 rootfstype=ext4 rootwait blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),-(rootfs)
+bootargs_512M=mem=512M mmz=ddr,0,0,48M vmalloc=500M
+bootargs_1G=mem=1G mmz=ddr,0,0,48M vmalloc=500M
+bootargs_2G=mem=2G mmz=ddr,0,0,48M vmalloc=500M
+bootargs_768M=mem=768M mmz=ddr,0,0,48M vmalloc=500M
+bootargs_1536M=mem=1536M mmz=ddr,0,0,48M vmalloc=500M
+bootargs_3840M=mem=3840M mmz=ddr,0,0,48M vmalloc=500M
+bootdelay=0
+stdin=serial
+stdout=serial
+stderr=serial

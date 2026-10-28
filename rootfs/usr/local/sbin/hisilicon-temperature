@@ -1,0 +1,40 @@
+#!/bin/sh
+# Prefer standard kernel interfaces; keep the vendor 4.4 proc fallback.
+LC_ALL=C
+export LC_ALL
+
+format_millicelsius()
+{
+    awk -v value="$1" 'BEGIN {
+        if (value !~ /^-?[0-9]+$/) exit 1
+        printf "%.1f°C\n", value / 1000
+    }'
+}
+
+for zone in /sys/class/thermal/thermal_zone*; do
+    [ -r "$zone/type" ] && [ -r "$zone/temp" ] || continue
+    case "$(cat "$zone/type" 2>/dev/null)" in
+        *cpu*|*soc*|*tsensor*|hi3798*)
+            value=$(cat "$zone/temp" 2>/dev/null) || continue
+            format_millicelsius "$value" && exit 0
+            ;;
+    esac
+done
+for sensor in /sys/class/hwmon/hwmon*; do
+    [ -r "$sensor/name" ] || continue
+    case "$(cat "$sensor/name" 2>/dev/null)" in
+        hi3798*|hisi*|*cpu*|*soc*)
+            [ -r "$sensor/temp1_input" ] || continue
+            value=$(cat "$sensor/temp1_input" 2>/dev/null) || continue
+            format_millicelsius "$value" && exit 0
+            ;;
+    esac
+done
+if [ -r /proc/msp/pm_cpu ]; then
+    value=$(awk '/Tsensor:.*temperature/ && $4 ~ /^-?[0-9]+$/ { print $4; exit }' /proc/msp/pm_cpu)
+    if [ -n "$value" ]; then
+        printf '%s°C\n' "$value"
+        exit 0
+    fi
+fi
+printf '%s\n' 'N/A (sensor unavailable)'

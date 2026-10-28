@@ -1,0 +1,17 @@
+[Unit]
+Description=Grow ext4 within the Hi3798MV200 root partition
+DefaultDependencies=no
+Requires=systemd-remount-fs.service
+After=systemd-remount-fs.service
+Before=local-fs-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/local-resize2fs.sh
+TimeoutStartSec=180
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=local-fs-pre.target

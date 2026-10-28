@@ -1,0 +1,51 @@
+#!/bin/sh
+# This order follows the SDK: many drivers discover peers through hi_common
+# callbacks, so ELF dependencies alone are insufficient.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+expected=4.4.35_hi3798mv2x
+if [ "$(uname -r)" != "$expected" ]; then
+    echo "HiSilicon modules require $expected; running $(uname -r)" >&2
+    exit 1
+fi
+
+load_module()
+{
+    priority=$1
+    module=$2
+    shift 2
+    echo "HiSilicon: loading $module"
+    if ! modprobe "$module" "$@"; then
+        echo "HiSilicon: failed to load $module ($priority)" >&2
+        [ "$priority" != required ] || exit 1
+    fi
+}
+
+load_module required hi_media
+load_module required hi_mmz
+load_module required hi_common
+load_module required hi_pdm
+load_module required hi_pq
+load_module required hi_cipher
+load_module required hi_hdmi
+load_module required hi_vou
+load_module optional hi_gpio
+load_module optional hi_gpio_i2c i2cmode=2
+load_module optional hi_i2c
+load_module required hi_tde
+for module in hi_otp hi_demux hi_adec hi_vfmw hi_vpss hi_vdec hi_adsp hi_aiao hi_sync hi_pvr hi_mce hi_tuner; do
+    load_module optional "$module"
+done
+load_module required hi_fb
+
+for module in mali hi_dbe hi_ir hi_jpeg hi_jpge hi_png hi_advca hi_venc hi_aenc hi_keyled hi_sci hi_vi hi_pmoc ehci_platform ohci_platform xhci_plat_hcd libahci libahci_platform ahci_platform; do
+    load_module optional "$module"
+done
+
+# devtmpfs/udev create device nodes. Do not overwrite Debian's /dev setup.
+if [ ! -d /sys/class/graphics/fb0 ]; then
+    echo "HiSilicon: framebuffer fb0 was not registered" >&2
+    exit 1
+fi
+echo "HiSilicon: framebuffer ready ($(cat /sys/class/graphics/fb0/name))"

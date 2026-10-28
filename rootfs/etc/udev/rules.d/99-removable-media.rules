@@ -1,0 +1,7 @@
+# Filesystem probing is provided by Debian's earlier persistent-storage rules.
+ACTION!="add|change", GOTO="removable_media_end"
+SUBSYSTEM!="block", GOTO="removable_media_end"
+ENV{ID_FS_USAGE}!="filesystem", GOTO="removable_media_end"
+ENV{ID_BUS}=="usb", TAG+="systemd", ENV{SYSTEMD_WANTS}+="removable-media@%k.service"
+ENV{ID_DRIVE_FLASH_SD}=="1", TAG+="systemd", ENV{SYSTEMD_WANTS}+="removable-media@%k.service"
+LABEL="removable_media_end"

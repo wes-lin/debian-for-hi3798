@@ -1,0 +1,12 @@
+[Unit]
+Description=Removable media filesystem on %I
+BindsTo=dev-%i.device
+After=dev-%i.device local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/removable-media mount %I
+ExecStop=/usr/local/sbin/removable-media unmount %I
+TimeoutStartSec=90
+TimeoutStopSec=20

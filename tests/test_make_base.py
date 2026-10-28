@@ -1,0 +1,50 @@
+"""Check base-image configuration without requiring root or network access."""
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+PROJECT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("make_base", PROJECT / "scripts/make_base.py")
+base = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(base)
+
+
+class BaseConfigurationTests(unittest.TestCase):
+    def test_explicit_packages_match_original_image(self):
+        config = base.load_config(PROJECT / "configs/base/stretch.json")
+        original = {line.split()[0] for line in (PROJECT / "docs/original-packages.txt").read_text().splitlines()}
+        self.assertFalse(set(config["packages"]) - original)
+        self.assertEqual(config["locale"], "C.UTF-8")
+
+    def test_boot_and_ssh_configuration(self):
+        config = base.load_config(PROJECT / "configs/base/stretch.json")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base.configure(root, config)
+            self.assertEqual((root / "etc/hostname").read_text().strip(), "hi3798mv200")
+            ssh = (root / "etc/ssh/sshd_config").read_text()
+            self.assertIn("PermitRootLogin yes\n", ssh)
+            self.assertIn("PermitEmptyPasswords no\n", ssh)
+            keygen = (root / "etc/systemd/system/histb-ssh-keygen.service").read_text()
+            self.assertIn("Before=ssh.service", keygen)
+            self.assertTrue((root / "etc/systemd/system/multi-user.target.wants/ssh.service").is_symlink())
+            self.assertIn("iface eth0 inet dhcp", (root / "etc/network/interfaces.d/eth0").read_text())
+            self.assertNotIn("/dev/mmcblk", (root / "etc/fstab").read_text())
+            self.assertIn("stretch/updates", (root / "etc/apt/sources.list").read_text())
+
+    def test_rejects_invalid_profile_before_bootstrap(self):
+        config = base.load_config(PROJECT / "configs/base/stretch.json")
+        for key, value in (("hostname", "test\nroot"), ("timezone", "../../etc/passwd"),
+                           ("mirror", "http://example.test/\ninjected"),
+                           ("packages", ["openssh-server;bad"]), ("architecture", "armhf")):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "profile.json"
+                path.write_text(json.dumps(dict(config, **{key: value})))
+                with self.assertRaises(ValueError):
+                    base.load_config(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Adapt an extracted Debian system and its ext4 image without root/mount/chroot.
+
+The original image supplies filesystem ownership, symlinks and package metadata;
+only the generated overlay is injected with debugfs. The extracted directory is
+also updated so the adaptation can be reviewed there.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import struct
+import subprocess
+import tempfile
+from slim_debian_data import plan as slim_plan, apply_tree as slim_tree, zero_free_blocks
+
+
+PROJECT = Path(__file__).resolve().parents[1]
+SDK = Path(os.environ.get("HISTB_SDK_ROOT", PROJECT.parent / "HiSTBLinuxV100R005C00SPC060-2")).resolve()
+WORK_ROOT = Path(os.environ.get("HISTB_WORK_ROOT", PROJECT.parent)).resolve()
+BOARD = SDK / "out/hi3798mv200/hi3798mv2dmo"
+KERNEL = BOARD / "obj64/source/kernel/linux-4.4.y"
+TEMPLATES = PROJECT
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as source:
+        for data in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(data)
+    return result.hexdigest()
+
+
+def quote(path):
+    value = str(path)
+    if "\n" in value or "\r" in value:
+        raise ValueError("Newlines are not supported in debugfs paths")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def debian_bootargs(text):
+    entries = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    for key in ("bootargs", "bootargs_emmc", "bootargs_usb"):
+        value = entries.get(key, "")
+        root = "root=/dev/sda2" if key == "bootargs_usb" else "root=/dev/mmcblk0p7"
+        layout = "blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),-(rootfs)"
+        if root not in value.split() or layout not in value.split():
+            raise ValueError("Unexpected Debian root partition layout: " + key)
+    if "0x7000 0x10000" not in entries.get("bootcmd", ""):
+        raise ValueError("Unexpected Debian kernel load offset")
+    return text
+
+
+def pack(raw, image, block, blocks):
+    runs = []
+    zero = bytes(block)
+    with raw.open("rb") as src:
+        for index in range(blocks):
+            # DONT_CARE preserves old eMMC contents. Even allocated file blocks
+            # can contain zeroes, so explicitly fill them instead of skipping.
+            kind = 0xCAC2 if src.read(block) == zero else 0xCAC1
+            if runs and runs[-1][0] == kind:
+                runs[-1][2] += 1
+            else:
+                runs.append([kind, index, 1])
+    with raw.open("rb") as src, image.open("wb") as dst:
+        dst.write(struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12,
+                              block, blocks, len(runs), 0))
+        for kind, start, count in runs:
+            length = count * block if kind == 0xCAC1 else 4
+            dst.write(struct.pack("<HHII", kind, 0, count, 12 + length))
+            if kind == 0xCAC2:
+                dst.write(struct.pack("<I", 0))
+            else:
+                src.seek(start * block)
+                while length:
+                    data = src.read(min(length, 1024 * 1024))
+                    dst.write(data)
+                    length -= len(data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", type=Path, default=WORK_ROOT / "artifacts/debian-base/stretch-arm64.img")
+    parser.add_argument("--tree", type=Path, default=WORK_ROOT / "build/debian/rootfs-from-base")
+    parser.add_argument("--size-mib", type=int, default=512,
+                        help="Filesystem image size; runtime root partition uses remaining eMMC")
+    parser.add_argument("--output", type=Path, default=WORK_ROOT / "artifacts/debian")
+    parser.add_argument("--raw-output", type=Path, default=WORK_ROOT / "build/debian/rootfs-adapted.img")
+    parser.add_argument("--slim", action="store_true", help="Trim APT caches, unused translations and documentation")
+    parser.add_argument("--with-rtl8188fu", action="store_true",
+                        help="Build and install the RTL8188FTV USB Wi-Fi driver for the current ARM64 kernel")
+    args = parser.parse_args()
+    original, tree, output = args.image.resolve(), args.tree.resolve(), args.output.resolve()
+    if not original.is_file():
+        raise SystemExit("Base image is missing: " + str(original)
+                         + "\nCreate it first: sudo bash " + str(PROJECT / "make-base.sh"))
+    raw_output = args.raw_output.resolve()
+    if not (SDK / "cfg.mak").is_file():
+        raise SystemExit("SDK is missing; set HISTB_SDK_ROOT to a built Hi3798MV200 SDK")
+    os.environ["HISTB_SDK_ROOT"] = str(SDK)
+    os.environ["PATH"] = str(SDK / "tools/linux/utils/bin") + os.pathsep + os.environ.get("PATH", "")
+    for utility in ("debugfs", "e2fsck", "resize2fs", "tune2fs", "depmod", "modinfo", "mkbootargs"):
+        if not shutil.which(utility):
+            raise SystemExit("Required host tool is missing: " + utility)
+    if not (tree / "lib/systemd/systemd").is_file():
+        tree.mkdir(parents=True, exist_ok=True)
+        run("debugfs", "-R", "rdump / " + quote(tree), original)
+        if not (tree / "lib/systemd/systemd").is_file():
+            raise SystemExit("Could not extract the original Debian system")
+    release = (KERNEL / "include/config/kernel.release").read_text().strip()
+    if release != "4.4.35_hi3798mv2x":
+        raise SystemExit("Unexpected kernel release: " + release)
+    if args.size_mib < 500:
+        raise SystemExit("Use at least 500 MiB for this Debian image; shrinking is not automatic")
+    publish_output = output
+    publish_output.parent.mkdir(parents=True, exist_ok=True)
+    board_config = PROJECT / "configs/hi3798mv200"
+    bootargs = debian_bootargs((board_config / "emmc_bootargs.txt").read_text())
+    source_hash = digest(original)
+    exists_cache = {}
+
+    def image_exists(path):
+        name = "/" + str(path).lstrip("/")
+        if name not in exists_cache:
+            result = run("debugfs", "-R", "stat " + quote(name), original,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            exists_cache[name] = "Inode:" in result.stdout
+        return exists_cache[name]
+
+    def image_text(path):
+        return run("debugfs", "-R", "cat " + quote(path), original,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+
+    with tempfile.TemporaryDirectory(prefix="debian-adapt-", dir=publish_output.parent) as tmp:
+        workspace = Path(tmp)
+        output = workspace / "package"
+        output.mkdir()
+        overlay = workspace / "overlay"
+        overlay.mkdir()
+        modes = {}
+        cleanup = slim_plan(original, workspace) if args.slim else []
+
+        def put(destination, contents=None, source=None, mode=0o644):
+            path = overlay / destination.lstrip("/")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if source is not None:
+                shutil.copyfile(source, path)
+            else:
+                path.write_text(contents)
+            path.chmod(mode)
+            modes[path.relative_to(overlay)] = mode
+
+        module_dir = "lib/modules/" + release
+        modules = []
+        module_sources = [(Path(entry.removeprefix("kernel/")), KERNEL / entry.removeprefix("kernel/"))
+                          for entry in (KERNEL / "modules.order").read_text().splitlines()]
+        # The SDK may rebuild AIAO separately after the kernel module pass.
+        # Use that ALSA-enabled artifact when the selected SDK config requires it.
+        if "CFG_HI_SND_ALSA_AO_SUPPORT=y" in (SDK / "cfg.mak").read_text().splitlines():
+            alsa_module = BOARD / "obj64/source/msp/drv/aiao/aiao_v1_1/hi_aiao.ko"
+            nm = SDK / "tools/linux/toolchains/aarch64-histbv100-linux/bin/aarch64-histbv100-linux-nm"
+            if not alsa_module.is_file():
+                raise SystemExit("Build the SDK AIAO driver with ALSA output before generating the Debian image")
+            symbols = subprocess.check_output([str(nm), str(alsa_module)], text=True)
+            if not any(line.endswith(" T AO_ALSA_ModInit") for line in symbols.splitlines()):
+                raise SystemExit("SDK hi_aiao.ko does not provide ALSA output; rebuild the AIAO driver")
+            module_sources = [(relative, alsa_module if relative.name == "hi_aiao.ko" else source)
+                              for relative, source in module_sources]
+        if args.with_rtl8188fu:
+            if "CONFIG_CFG80211=m" not in (KERNEL / ".config").read_text().splitlines():
+                raise SystemExit("RTL8188FU requires CONFIG_CFG80211=m in this kernel build")
+            driver = workspace / "rtl8188fu"
+            run("make", "-C", SDK, "-f", "rtl8188fu.mak", "HISI_LINUX_ENV=ok",
+                "RTL8188FU_BUILD_DIR=" + str(driver), "-j" + str(int(os.environ.get("RTL8188FU_JOBS", "8"))),
+                "rtl8188fu")
+            module_sources.append((Path("drivers/net/wireless/rtl8188fu/rtl8188fu.ko"), driver / "rtl8188fu.ko"))
+        for relative, module in module_sources:
+            with module.open("rb") as binary:
+                header = binary.read(20)
+            if header[:6] != b"\x7fELF\x02\x01" or struct.unpack("<H", header[18:20])[0] != 183:
+                raise SystemExit("Module is not AArch64: " + str(module))
+            # Select the target release so host built-in modules with the same
+            # name cannot override metadata from the explicitly supplied file.
+            vermagic = subprocess.check_output(["modinfo", "-k", release, "-F", "vermagic", str(module)], text=True)
+            if not vermagic.split() or vermagic.split()[0] != release:
+                raise SystemExit("Module/kernel mismatch: " + str(module))
+            put(module_dir + "/kernel/" + str(relative), source=module)
+            modules.append({"path": str(relative), "sha256": digest(module)})
+        for name in ("modules.order", "modules.builtin"):
+            put(module_dir + "/" + name, source=KERNEL / name)
+        if args.with_rtl8188fu:
+            order = overlay / module_dir / "modules.order"
+            order.write_text(order.read_text().rstrip() + "\nkernel/drivers/net/wireless/rtl8188fu/rtl8188fu.ko\n")
+        run("depmod", "-b", overlay, "-F", KERNEL / "System.map", release)
+        for path in (overlay / module_dir).glob("modules.*"):
+            modes[path.relative_to(overlay)] = 0o644
+
+        # Static files mirror their destination paths in the image.
+        # Permissions are explicit rather than inherited from the host checkout.
+        rootfs = TEMPLATES / "rootfs"
+        executable_dirs = {Path("usr/local/sbin"), Path("usr/sbin"), Path("etc/update-motd.d")}
+        for source in sorted(rootfs.rglob("*")):
+            if source.is_symlink():
+                raise SystemExit("Static rootfs symlinks must be declared in links: " + str(source))
+            if source.is_file():
+                relative = source.relative_to(rootfs)
+                mode = 0o755 if relative.parent in executable_dirs else 0o644
+                put(str(relative), source=source, mode=mode)
+        for dependency in ("/bin/bash", "/usr/bin/flock", "/usr/bin/timeout", "/usr/bin/sha256sum", "/bin/mount", "/bin/umount", "/bin/findmnt", "/sbin/udevadm"):
+            if not image_exists(dependency):
+                raise SystemExit("Removable media runtime dependency missing from image: " + dependency)
+        put("boot/config-" + release, source=KERNEL / ".config")
+        put("boot/System.map-" + release, source=KERNEL / "System.map")
+        fstab = image_text("/etc/fstab")
+        if any(line.split() and not line.lstrip().startswith("#") and len(line.split()) > 1
+               and line.split()[1] == "/" for line in fstab.splitlines()):
+            raise SystemExit("Existing root fstab entry requires explicit review")
+        put("etc/fstab", contents=fstab.rstrip() + "\n/dev/mmcblk0p7 / ext4 defaults,noatime 0 1\n")
+        if image_exists("/etc/systemd/system/resize2fs.service"):
+            put("usr/share/doc/hisilicon/resize2fs.service.original",
+                contents=image_text("/etc/systemd/system/resize2fs.service"))
+        links = {
+            "etc/systemd/system/sysinit.target.wants/hisilicon-modules.service": "../hisilicon-modules.service",
+            "etc/systemd/system/getty.target.wants/serial-getty@ttyAMA0.service": "/lib/systemd/system/serial-getty@.service",
+            "etc/systemd/system/local-fs-pre.target.wants/resize2fs.service": "../resize2fs.service",
+            "etc/systemd/system/multi-user.target.wants/removable-media-scan.service": "../removable-media-scan.service",
+        }
+        removals = [folder.relative_to(tree) / "resize2fs.service"
+                    for folder in (tree / "etc/systemd/system").iterdir()
+                    if folder.is_dir() and folder.name.endswith((".wants", ".requires"))
+                    and image_exists(folder.relative_to(tree) / "resize2fs.service")]
+        manifest = {"source_image": str(original), "source_image_sha256": source_hash, "kernel_release": release,
+                    "rootfs_size_mib": args.size_mib, "rootfs_start_mib": 46,
+                    "rootfs_partition_size": "remaining eMMC after 46 MiB; no others partition",
+                    "root_device": "/dev/mmcblk0p7", "modules": modules,
+                    "resize_service": "enabled; validates mmcblk0p7 at 46 MiB and grows ext4 within its boundary",
+                    "removable_media": {"root": "/mnt/media", "identity": "filesystem UUID",
+                                        "startup_scan": "enabled", "hotplug": "udev + systemd device-bound service",
+                                        "optional_helpers": {name: image_exists("/sbin/" + name)
+                                                             for name in ("mount.exfat", "mount.ntfs-3g")}},
+                    "not_installed": ["SDK BusyBox/udev/libc", "prebuilt fusion.ko/tntfs.ko", "Docker binaries"]}
+        if args.slim:
+            manifest["cleanup"] = {"entries": len(cleanup), "languages_retained": ["English", "Chinese", "C/POSIX"],
+                                   "documentation_retained": ["copyright/license notices", "HiSilicon adaptation records"],
+                                   "packages_removed": [], "services_disabled": []}
+        put("usr/share/doc/hisilicon/adaptation.json", contents=json.dumps(manifest, indent=2) + "\n")
+
+        raw = workspace / "rootfs-debian.img"
+        shutil.copyfile(original, raw)
+        run("e2fsck", "-f", "-p", raw)
+        with raw.open("r+b") as image:
+            image.truncate(args.size_mib * 1024 * 1024)
+        run("resize2fs", raw, str(args.size_mib) + "M")
+        run("tune2fs", "-m", "1", raw)
+
+        commands = []
+        for path, directory in cleanup:
+            commands.append(("rmdir " if directory else "rm ") + quote("/" + str(path)))
+        directories = sorted({path.parent for path in modes} | {
+            Path(name).parent for name in links}, key=lambda path: len(path.parts))
+        all_directories = set()
+        for directory in directories:
+            all_directories.add(directory)
+            all_directories.update(parent for parent in directory.parents if str(parent) != ".")
+        for directory in sorted(all_directories, key=lambda path: (len(path.parts), str(path))):
+            if str(directory) == "." or image_exists(directory):
+                continue
+            commands.extend(["mkdir " + quote("/" + str(directory)),
+                             "set_inode_field " + quote("/" + str(directory)) + " mode 040755"])
+        for path in removals:
+            commands.append("rm " + quote("/" + str(path)))
+        for path, mode in sorted(modes.items()):
+            target = "/" + str(path)
+            if image_exists(path):
+                commands.append("rm " + quote(target))
+            commands.extend(["write " + quote(overlay / path) + " " + quote(target),
+                             "set_inode_field " + quote(target) + " mode 0%o" % (stat.S_IFREG | mode)])
+        for name, target in links.items():
+            if image_exists(name):
+                if Path(name) not in removals:
+                    commands.append("rm " + quote("/" + name))
+            commands.append("symlink " + quote("/" + name) + " " + quote(target))
+        command_file = workspace / "debugfs.commands"
+        command_file.write_text("\n".join(commands) + "\n")
+        with (output / "debugfs-adaptation.log").open("w") as log:
+            run("debugfs", "-w", "-f", command_file, raw, stdout=log, stderr=subprocess.STDOUT)
+        log_text = (output / "debugfs-adaptation.log").read_text()
+        for message in ("File not found", "already exists", "Could not", "Command not found", "Usage:", "No space left"):
+            if message in log_text:
+                raise SystemExit("debugfs failed: inspect debugfs-adaptation.log")
+        run("e2fsck", "-f", "-n", raw)
+        if args.slim:
+            zero_free_blocks(raw)
+            run("e2fsck", "-f", "-n", raw)
+
+        # Apply the same overlay to the extracted directory for review.
+        slim_tree(tree, cleanup)
+        for path in removals:
+            (tree / path).unlink(missing_ok=True)
+        for path, mode in modes.items():
+            destination = tree / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.is_symlink():
+                destination.unlink()
+            shutil.copyfile(overlay / path, destination)
+            destination.chmod(mode)
+        for name, target in links.items():
+            destination = tree / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists() or destination.is_symlink():
+                destination.unlink()
+            destination.symlink_to(target)
+
+        name = "rootfs_debian_%dM.ext4" % args.size_mib
+        with raw.open("rb") as image:
+            image.seek(1024)
+            superblock = image.read(1024)
+        block = 1024 << struct.unpack_from("<I", superblock, 24)[0]
+        blocks = struct.unpack_from("<I", superblock, 4)[0]
+        if block * blocks != args.size_mib * 1024 * 1024:
+            raise SystemExit("Filesystem size does not match the requested image size")
+        pack(raw, output / name, block, blocks)
+        raw_output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(raw, raw_output)
+
+        sdk_images = BOARD / "image/emmc_image"
+        for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img", "hi_kernel.bin"):
+            shutil.copyfile(sdk_images / image, output / image)
+        (output / "emmc_bootargs.txt").write_text(bootargs)
+        run("mkbootargs", "-s", "64", "-r", output / "emmc_bootargs.txt", "-o", output / "bootargs.bin")
+        xml = (board_config / "emmc_partitions.xml").read_bytes()
+        xml = xml.replace(b'Length="512M"', ('Length="%dM"' % args.size_mib).encode())
+        xml = xml.replace(b"rootfs_debian_512M.ext4", name.encode())
+        (output / "emmc_partitions.xml").write_bytes(xml)
+        shutil.copyfile(TEMPLATES / "README.md", output / "README.md")
+        manifest["artifacts"] = {name: digest(output / name), "hi_kernel.bin": digest(output / "hi_kernel.bin"),
+                                 "bootargs.bin": digest(output / "bootargs.bin")}
+        manifest["sparse_zero_blocks"] = "FILL zero; no DONT_CARE chunks"
+        (output / "adaptation.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (output / "verification.txt").write_text(
+            "Filesystem: e2fsck -fn passed before sparse encoding\n"
+            "Sparse zero blocks: explicit FILL, no DONT_CARE\n"
+            "Modules: matching AArch64 ELF and kernel vermagic\n"
+            "Rootfs image: %d MiB at 46 MiB, /dev/mmcblk0p7\n" % args.size_mib
+            + "Runtime root partition: remaining eMMC; filesystem grows on first boot\n"
+            + "resize2fs.service: enabled; filesystem-only growth\n"
+            + "Source image SHA256: " + source_hash + "\n"
+            + "Hardware boot: requires on-device validation\n"
+        )
+        if digest(original) != source_hash:
+            raise SystemExit("Original image changed unexpectedly")
+        sums = "".join(digest(path) + "  " + path.name + "\n"
+                       for path in sorted(output.iterdir()) if path.is_file())
+        (output / "SHA256SUMS").write_text(sums)
+        previous = workspace / "previous-package"
+        if publish_output.exists():
+            publish_output.rename(previous)
+        try:
+            output.rename(publish_output)
+        except OSError:
+            if previous.exists():
+                previous.rename(publish_output)
+            raise
+    if digest(original) != source_hash:
+        raise SystemExit("Original image changed unexpectedly")
+    print("Adapted Debian directory:", tree)
+    print("Flash image directory:", publish_output)
+    print("Source image unchanged:", source_hash)
+
+
+if __name__ == "__main__":
+    main()

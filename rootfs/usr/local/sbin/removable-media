@@ -1,0 +1,149 @@
+#!/bin/bash
+# Debian 9/systemd 232 compatible. Invoked by device-bound systemd services.
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+MOUNT_ROOT=/mnt/media
+FILESYSTEMS='ext2 ext3 ext4 vfat exfat ntfs'
+READ_ONLY=no
+MEDIA_UID=0
+MEDIA_GID=0
+MEDIA_UMASK=0022
+CONFIG=/etc/removable-media.conf
+STATE=/run/removable-media
+[[ ! -f "$CONFIG" ]] || source "$CONFIG"
+
+fail() { echo "removable-media: $*" >&2; exit 1; }
+props() {
+    local key value
+    P=()
+    while IFS='=' read -r key value; do
+        case "$key" in
+            ID_FS_USAGE|ID_FS_TYPE|ID_FS_UUID|ID_BUS|ID_SERIAL|ID_PATH|ID_PART_ENTRY_NUMBER)
+                P["$key"]=$value ;;
+        esac
+    done < <(udevadm info --query=property --name="/dev/$1" 2>/dev/null || true)
+}
+declare -A P
+eligible() {
+    local path
+    [[ "$1" =~ ^(sd[a-z]+[0-9]*|mmcblk[0-9]+(p[0-9]+)?)$ ]] || return 1
+    [[ "${P[ID_FS_USAGE]:-}" == filesystem ]] || return 1
+    [[ "${P[ID_BUS]:-}" != usb ]] || return 0
+    path=$(readlink -f "/sys/class/block/$1")
+    while [[ "$path" != / && -n "$path" ]]; do
+        if [[ -f "$path/device/type" ]] && [[ $(cat "$path/device/type") == SD ]]; then
+            return 0
+        fi
+        path=${path%/*}
+    done
+    return 1
+}
+mounted_id() { findmnt -rn -M "$1" -o MAJ:MIN 2>/dev/null || true; }
+short_hash() { sha256sum | cut -c1-20; }
+
+mount_media() {
+    local name=$1 device="/dev/$1" fs id target suffix options driver attempt child actual
+    props "$name"
+    if ! eligible "$name"; then echo "Skipped non-removable/non-filesystem device: $name"; return; fi
+    # Dedicated consumers (e.g. Docker) can own a UUID-backed native mount unit.
+    # Delegate instead of racing that unit with a second mount command.
+    if [[ -f /etc/removable-media.mounts ]]; then
+        local managed_uuid managed_unit extra
+        while read -r managed_uuid managed_unit extra; do
+            [[ "$managed_uuid" == "${P[ID_FS_UUID]:-}" && -n "$managed_uuid" ]] || continue
+            [[ "$managed_unit" =~ ^[A-Za-z0-9_.\\-]+\.mount$ && -z "$extra" ]] || fail 'Invalid managed mount mapping'
+            systemctl start "$managed_unit"
+            echo "Delegated $device to $managed_unit"
+            return
+        done < /etc/removable-media.mounts
+    fi
+    fs=${P[ID_FS_TYPE]:-}
+    [[ " $FILESYSTEMS " == *" $fs "* && -n "$fs" ]] || fail "Unsupported filesystem: $fs"
+    if findmnt -rn -S "$device" >/dev/null; then echo "Already mounted: $device"; return; fi
+    if [[ ! -e "/sys/class/block/$name/partition" ]]; then
+        for child in /sys/class/block/"$name"/*/partition; do
+            [[ ! -e "$child" ]] || fail "Disk has partitions: $name"
+        done
+    fi
+    [[ "$MOUNT_ROOT" == /* && "$MOUNT_ROOT" != / && ! -L "$MOUNT_ROOT" ]] || fail 'Invalid mount root'
+    [[ $(readlink -m "$MOUNT_ROOT") == "$MOUNT_ROOT" ]] || fail 'Mount root must be canonical without symlinks'
+    mkdir -p "$MOUNT_ROOT"
+    id=${P[ID_FS_UUID]:-}
+    if [[ ! "$id" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]; then
+        id="volume-$(printf '%s:%s' "${P[ID_SERIAL]:-${P[ID_PATH]:-$name}}" "${P[ID_PART_ENTRY_NUMBER]:-whole}" | short_hash)"
+    fi
+    target="$MOUNT_ROOT/$id"
+    if [[ -n $(mounted_id "$target") ]]; then
+        suffix=$(printf '%s:%s' "${P[ID_PATH]:-}" "$name" | short_hash)
+        target="$target-$suffix"
+    fi
+    [[ ! -L "$target" && -z $(mounted_id "$target") ]] || fail "Destination occupied: $target"
+    mkdir -p "$target"
+    [[ -z $(find "$target" -mindepth 1 -maxdepth 1 -print -quit) ]] || fail "Destination not empty: $target"
+    options=nosuid,nodev,noexec,noatime
+    case "$READ_ONLY" in yes|true|1) options+=,ro ;; no|false|0) options+=,rw ;; *) fail 'Invalid READ_ONLY' ;; esac
+    case "$fs" in
+        vfat|exfat|ntfs)
+            [[ "$MEDIA_UID" =~ ^[0-9]+$ && "$MEDIA_GID" =~ ^[0-9]+$ && "$MEDIA_UMASK" =~ ^[0-7]{3,4}$ ]] || fail 'Invalid uid/gid/umask'
+            options+=",uid=$MEDIA_UID,gid=$MEDIA_GID,umask=$MEDIA_UMASK" ;;
+    esac
+    driver=$fs
+    case "$fs" in
+        ntfs) driver=ntfs-3g; command -v mount.ntfs-3g >/dev/null || fail 'Install ntfs-3g for NTFS volumes' ;;
+        exfat) command -v mount.exfat >/dev/null || fail 'Install exfat-fuse for exFAT volumes' ;;
+    esac
+    for attempt in 1 2 3; do
+        if timeout -k 2 8 mount -t "$driver" -o "$options" "$device" "$target"; then
+            actual=$(mounted_id "$target")
+            [[ -n "$actual" ]] || fail 'Mount not visible in system mount namespace'
+            # State is private data, never sourced as shell code.
+            printf '%s\n%s\n%s\n' "$device" "$target" "$actual" > "$STATE/$name.state.tmp"
+            mv "$STATE/$name.state.tmp" "$STATE/$name.state"
+            echo "Mounted $device ($fs) at $target"
+            return
+        fi
+        [[ -b "$device" ]] || break
+        sleep 1
+    done
+    rmdir "$target"
+    fail "Mount failed: $device"
+}
+
+unmount_media() {
+    local name=$1 record="$STATE/$1.state" actual
+    local -a saved
+    [[ -f "$record" ]] || return 0
+    mapfile -t saved < "$record"
+    [[ ${#saved[@]} == 3 && "${saved[0]}" == "/dev/$name" && "${saved[1]}" == /* ]] || fail 'Invalid mount state'
+    actual=$(mounted_id "${saved[1]}")
+    if [[ -n "$actual" ]]; then
+        [[ "$actual" == "${saved[2]}" ]] || fail 'Refusing to unmount replacement filesystem'
+        if ! umount "${saved[1]}"; then
+            [[ ! -b "${saved[0]}" ]] || fail 'Device busy; close files before ejecting'
+            umount -l "${saved[1]}"
+        fi
+    fi
+    [[ ! -d "${saved[1]}" ]] || rmdir "${saved[1]}"
+    rm -f "$record"
+    echo "Unmounted ${saved[1]}"
+}
+
+# Allow read-only helper inspection and unit tests without invoking an action.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
+case "${1:-}" in
+    scan)
+        for block in /sys/class/block/*; do
+            name=${block##*/}
+            props "$name"
+            if eligible "$name"; then
+                systemctl --no-block start "removable-media@$name.service"
+            fi
+        done ;;
+    mount|unmount)
+        [[ "${2:-}" =~ ^[A-Za-z0-9]+$ ]] || fail 'A kernel block device name is required'
+        mkdir -p "$STATE"
+        exec 9>"$STATE/lock"
+        flock -x -w 60 9 || fail 'Timed out waiting for another mount operation'
+        if [[ "$1" == mount ]]; then mount_media "$2"; else unmount_media "$2"; fi ;;
+    *) fail "Usage: $0 {scan|mount DEVICE|unmount DEVICE}" ;;
+esac
