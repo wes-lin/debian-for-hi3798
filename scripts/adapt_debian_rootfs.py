@@ -20,11 +20,13 @@ from slim_debian_data import plan as slim_plan, apply_tree as slim_tree, zero_fr
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-SDK = Path(os.environ.get("HISTB_SDK_ROOT", PROJECT.parent / "HiSTBLinuxV100R005C00SPC060-4.4")).resolve()
+SDK = Path(os.environ.get("HISTB_SDK_ROOT", PROJECT.parent / "HiSTBLinuxV100R005C00SPC060-6.12")).resolve()
 WORK_ROOT = Path(os.environ.get("HISTB_WORK_ROOT", PROJECT.parent)).resolve()
 BOARD = SDK / "out/hi3798mv200/hi3798mv2dmo"
 KERNEL = BOARD / "obj64/source/kernel/linux-4.4.y"
+SNAP612 = Path(os.environ.get("HISTB_612_OUT", SDK / "out/hi3798mv200_6.12")).resolve()
 TEMPLATES = PROJECT
+DEFAULT_KERNEL_PROFILE = "6.12"
 
 
 def run(*args, **kwargs):
@@ -37,6 +39,34 @@ def digest(path):
         for data in iter(lambda: source.read(1024 * 1024), b""):
             result.update(data)
     return result.hexdigest()
+
+
+def kernel_profile(name):
+    """Select the SDK kernel build, module snapshot and flash artifacts.
+
+    6.12 is the active profile. The defaults point at the current
+    board-validated snapshot; override them with HISTB_612_* when the SDK
+    publishes a newer one. The 4.4 profile is retained for legacy images.
+    """
+    if name == "6.12":
+        kernel_build = Path(os.environ.get("HISTB_612_KERNEL", SNAP612 / "media-probe/kernel")).resolve()
+        modules = Path(os.environ.get("HISTB_612_MODULES", SNAP612 / "video-boardtest/modules")).resolve()
+        images = Path(os.environ.get("HISTB_612_IMAGES", SNAP612 / "tf-boardtest")).resolve()
+        for label, path in (("kernel build", kernel_build), ("module snapshot", modules),
+                            ("flash artifacts", images)):
+            if not path.is_dir():
+                raise SystemExit("6.12 " + label + " is missing: " + str(path)
+                                 + "\nSet HISTB_612_KERNEL/HISTB_612_MODULES/HISTB_612_IMAGES")
+        module_files = sorted(modules.glob("*.ko"))
+        if not module_files:
+            raise SystemExit("6.12 module snapshot has no .ko files: " + str(modules))
+        return {"name": "6.12", "kernel_build": kernel_build, "kernel_images": images,
+                "module_root": "kernel/drivers/histb612", "legacy_4_4": False,
+                "modules": [(Path(path.name), path) for path in module_files]}
+    if name == "4.4":
+        return {"name": "4.4", "kernel_build": KERNEL, "kernel_images": BOARD / "image/emmc_image",
+                "module_root": "kernel", "legacy_4_4": True, "modules": None}
+    raise SystemExit("Unknown kernel profile: " + name)
 
 
 def quote(path):
@@ -89,7 +119,9 @@ def pack(raw, image, block, blocks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", type=Path, default=WORK_ROOT / "artifacts/debian-base/stretch-arm64.img")
+    parser.add_argument("--image", type=Path, default=WORK_ROOT / "artifacts/debian-base/bookworm-arm64.img")
+    parser.add_argument("--kernel-profile", choices=("6.12", "4.4"),
+                        default=os.environ.get("HISTB_KERNEL_PROFILE", DEFAULT_KERNEL_PROFILE))
     parser.add_argument("--tree", type=Path, default=WORK_ROOT / "build/debian/rootfs-from-base")
     parser.add_argument("--size-mib", type=int, default=512,
                         help="Filesystem image size; runtime root partition uses remaining eMMC")
@@ -116,9 +148,25 @@ def main():
         run("debugfs", "-R", "rdump / " + quote(tree), original)
         if not (tree / "lib/systemd/systemd").is_file():
             raise SystemExit("Could not extract the original Debian system")
-    release = (KERNEL / "include/config/kernel.release").read_text().strip()
-    if release != "4.4.35_hi3798mv2x":
-        raise SystemExit("Unexpected kernel release: " + release)
+    # Debian 12 installs a merged-/usr layout: /lib, /bin and /sbin are
+    # symlinks. debugfs and depmod must operate on the real directories.
+    usr_merge = (tree / "lib").is_symlink() and (tree / "lib").resolve() == (tree / "usr/lib").resolve()
+
+    def image_path(relative):
+        path = Path(str(relative).lstrip("/"))
+        if usr_merge and path.parts and path.parts[0] in ("lib", "bin", "sbin"):
+            return Path("usr") / path
+        return path
+
+    profile = kernel_profile(args.kernel_profile)
+    kernel_build = profile["kernel_build"]
+    release = (kernel_build / "include/config/kernel.release").read_text().strip()
+    if not release:
+        raise SystemExit("Kernel release is empty: " + str(kernel_build / "include/config/kernel.release"))
+    if profile["legacy_4_4"] and release != "4.4.35_hi3798mv2x":
+        raise SystemExit("Unexpected 4.4 kernel release: " + release)
+    if not profile["legacy_4_4"] and not release.startswith("6.12."):
+        raise SystemExit("Unexpected 6.12 kernel release: " + release)
     if args.size_mib < 500:
         raise SystemExit("Use at least 500 MiB for this Debian image; shrinking is not automatic")
     publish_output = output
@@ -129,7 +177,7 @@ def main():
     exists_cache = {}
 
     def image_exists(path):
-        name = "/" + str(path).lstrip("/")
+        name = "/" + str(image_path(path))
         if name not in exists_cache:
             result = run("debugfs", "-R", "stat " + quote(name), original,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -137,7 +185,7 @@ def main():
         return exists_cache[name]
 
     def image_text(path):
-        return run("debugfs", "-R", "cat " + quote(path), original,
+        return run("debugfs", "-R", "cat " + quote("/" + str(image_path(path))), original,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
 
     with tempfile.TemporaryDirectory(prefix="debian-adapt-", dir=publish_output.parent) as tmp:
@@ -150,7 +198,7 @@ def main():
         cleanup = slim_plan(original, workspace) if args.slim else []
 
         def put(destination, contents=None, source=None, mode=0o644):
-            path = overlay / destination.lstrip("/")
+            path = overlay / str(image_path(destination))
             path.parent.mkdir(parents=True, exist_ok=True)
             if source is not None:
                 shutil.copyfile(source, path)
@@ -159,13 +207,17 @@ def main():
             path.chmod(mode)
             modes[path.relative_to(overlay)] = mode
 
-        module_dir = "lib/modules/" + release
+        module_dir = str(image_path("lib/modules/" + release))
         modules = []
-        module_sources = [(Path(entry.removeprefix("kernel/")), KERNEL / entry.removeprefix("kernel/"))
-                          for entry in (KERNEL / "modules.order").read_text().splitlines()]
+        if profile["legacy_4_4"]:
+            module_sources = [(Path(entry.removeprefix("kernel/")), kernel_build / entry.removeprefix("kernel/"))
+                              for entry in (kernel_build / "modules.order").read_text().splitlines()]
+        else:
+            module_sources = profile["modules"]
         # The SDK may rebuild AIAO separately after the kernel module pass.
         # Use that ALSA-enabled artifact when the selected SDK config requires it.
-        if "CFG_HI_SND_ALSA_AO_SUPPORT=y" in (SDK / "cfg.mak").read_text().splitlines():
+        if (profile["legacy_4_4"] and
+                "CFG_HI_SND_ALSA_AO_SUPPORT=y" in (SDK / "cfg.mak").read_text().splitlines()):
             alsa_module = BOARD / "obj64/source/msp/drv/aiao/aiao_v1_1/hi_aiao.ko"
             nm = SDK / "tools/linux/toolchains/aarch64-histbv100-linux/bin/aarch64-histbv100-linux-nm"
             if not alsa_module.is_file():
@@ -176,7 +228,10 @@ def main():
             module_sources = [(relative, alsa_module if relative.name == "hi_aiao.ko" else source)
                               for relative, source in module_sources]
         if args.with_rtl8188fu:
-            if "CONFIG_CFG80211=m" not in (KERNEL / ".config").read_text().splitlines():
+            if not profile["legacy_4_4"]:
+                raise SystemExit("--with-rtl8188fu is only supported by the legacy 4.4 kernel profile;"
+                                 " the SDK 6.12 snapshot has no matching driver target")
+            if "CONFIG_CFG80211=m" not in (kernel_build / ".config").read_text().splitlines():
                 raise SystemExit("RTL8188FU requires CONFIG_CFG80211=m in this kernel build")
             driver = workspace / "rtl8188fu"
             run("make", "-C", SDK, "-f", "rtl8188fu.mak", "HISI_LINUX_ENV=ok",
@@ -193,14 +248,19 @@ def main():
             vermagic = subprocess.check_output(["modinfo", "-k", release, "-F", "vermagic", str(module)], text=True)
             if not vermagic.split() or vermagic.split()[0] != release:
                 raise SystemExit("Module/kernel mismatch: " + str(module))
-            put(module_dir + "/kernel/" + str(relative), source=module)
-            modules.append({"path": str(relative), "sha256": digest(module)})
+            destination = module_dir + "/" + profile["module_root"] + "/" + str(relative)
+            put(destination, source=module)
+            modules.append({"path": profile["module_root"] + "/" + str(relative), "sha256": digest(module)})
         for name in ("modules.order", "modules.builtin"):
-            put(module_dir + "/" + name, source=KERNEL / name)
+            source = kernel_build / name
+            if source.is_file():
+                put(module_dir + "/" + name, source=source)
         if args.with_rtl8188fu:
             order = overlay / module_dir / "modules.order"
             order.write_text(order.read_text().rstrip() + "\nkernel/drivers/net/wireless/rtl8188fu/rtl8188fu.ko\n")
-        run("depmod", "-b", overlay, "-F", KERNEL / "System.map", release)
+        if usr_merge and not (overlay / "lib").exists():
+            (overlay / "lib").symlink_to("usr/lib")
+        run("depmod", "-b", overlay, "-F", kernel_build / "System.map", release)
         for path in (overlay / module_dir).glob("modules.*"):
             modes[path.relative_to(overlay)] = 0o644
 
@@ -218,8 +278,8 @@ def main():
         for dependency in ("/bin/bash", "/usr/bin/flock", "/usr/bin/timeout", "/usr/bin/sha256sum", "/bin/mount", "/bin/umount", "/bin/findmnt", "/sbin/udevadm"):
             if not image_exists(dependency):
                 raise SystemExit("Removable media runtime dependency missing from image: " + dependency)
-        put("boot/config-" + release, source=KERNEL / ".config")
-        put("boot/System.map-" + release, source=KERNEL / "System.map")
+        put("boot/config-" + release, source=kernel_build / ".config")
+        put("boot/System.map-" + release, source=kernel_build / "System.map")
         fstab = image_text("/etc/fstab")
         if any(line.split() and not line.lstrip().startswith("#") and len(line.split()) > 1
                and line.split()[1] == "/" for line in fstab.splitlines()):
@@ -239,6 +299,8 @@ def main():
                     if folder.is_dir() and folder.name.endswith((".wants", ".requires"))
                     and image_exists(folder.relative_to(tree) / "resize2fs.service")]
         manifest = {"source_image": str(original), "source_image_sha256": source_hash, "kernel_release": release,
+                    "kernel_profile": profile["name"], "kernel_build": str(kernel_build),
+                    "kernel_images": str(profile["kernel_images"]),
                     "rootfs_size_mib": args.size_mib, "rootfs_start_mib": 46,
                     "rootfs_partition_size": "remaining eMMC after 46 MiB; no others partition",
                     "root_device": "/dev/mmcblk0p7", "modules": modules,
@@ -333,8 +395,9 @@ def main():
         shutil.move(raw, raw_output)
 
         sdk_images = BOARD / "image/emmc_image"
-        for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img", "hi_kernel.bin"):
+        for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img"):
             shutil.copyfile(sdk_images / image, output / image)
+        shutil.copyfile(profile["kernel_images"] / "hi_kernel.bin", output / "hi_kernel.bin")
         (output / "emmc_bootargs.txt").write_text(bootargs)
         run("mkbootargs", "-s", "64", "-r", output / "emmc_bootargs.txt", "-o", output / "bootargs.bin")
         xml = (board_config / "emmc_partitions.xml").read_bytes()

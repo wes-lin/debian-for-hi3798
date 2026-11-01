@@ -4,7 +4,7 @@ DefaultDependencies=no
 Wants=systemd-udev-trigger.service
 After=systemd-udevd.service systemd-udev-trigger.service systemd-remount-fs.service
 Before=sysinit.target getty.target
-ConditionPathExists=/lib/modules/4.4.35_hi3798mv2x/modules.dep
+# Kernel-specific module presence is checked in hisilicon-modules.service.d.
 
 [Service]
 Type=oneshot

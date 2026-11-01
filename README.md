@@ -2,14 +2,15 @@
 
 默认直接从 Debian 软件仓库创建基础系统。制作步骤见
 [从软件包制作镜像](docs/from-packages.md)：先运行 `sudo bash make-base.sh`，
-再运行 `bash build.sh` 生成 SDK 4.4 烧录包。
+再运行 `bash build.sh` 生成 SDK 烧录包。
 
-输入为 `~/histb/artifacts/debian-base/stretch-arm64.img`：Debian 9、ARM64、systemd，
+输入为 `~/histb/artifacts/debian-base/bookworm-arm64.img`：Debian 12、ARM64、systemd，
 默认容量 500 MiB，由 `make-base.sh` 生成。旧 `rootfs.img` 已删除。
-适配使用当前 `4.4.35_hi3798mv2x` 内核和同一次构建的模块，烧写文件系统为 512 MiB，启动后自动扩到剩余 eMMC。
+适配默认使用 SDK 6.12 快照的内核和模块（`--kernel-profile 4.4` 可回退旧内核），
+烧写文件系统为 512 MiB，启动后自动扩到剩余 eMMC。
 
 本工程已从 SDK 迁到 `~/histb/debian-for-hi3798`，与 `emuelec-for-hi3798` 平级。
-SDK 仅提供已构建的 4.4 内核、模块、工具和板级镜像；Debian 的脚本和 overlay 在本工程维护。
+SDK 仅提供已构建的内核、模块、工具和板级镜像；Debian 的脚本和 overlay 在本工程维护。
 
 ## 目录组织
 
@@ -33,14 +34,17 @@ SDK 仅提供已构建的 4.4 内核、模块、工具和板级镜像；Debian �
 在本工程执行（主机需要 Python 3、e2fsprogs 和 kmod）：
 
 ```bash
-HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-4.4" \
+HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-6.12" \
 HISTB_WORK_ROOT="$HOME/histb" \
 bash ./build.sh
 ```
 
-两项路径默认分别为本工程同级的 `HiSTBLinuxV100R005C00SPC060-4.4` 和本工程父目录。
+两项路径默认分别为本工程同级的 `HiSTBLinuxV100R005C00SPC060-6.12` 和本工程父目录。
+6.12 默认读取 SDK 的
+`out/hi3798mv200_6.12/{media-probe/kernel,video-boardtest/modules,tf-boardtest}`，
+可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 覆盖。
+需要旧内核时使用 `bash build.sh --kernel-profile 4.4`，它读取 4.4 内核构建目录。
 提取树不存在时自动从基础镜像提取，SDK 的 `mkbootargs` 工具路径由脚本设置。
-SDK 内仍可运行 `python3 scripts/manage-44-images.py build debian`，它调用此入口。
 
 普通用户提取时可能看到 debugfs 的 chown 权限提示。提取目录用于查看和修改，
 镜像生成通过复制原始 ext4 再注入适配文件，保留原文件的 UID/GID、权限及链接；
@@ -67,14 +71,18 @@ SDK 内仍可运行 `python3 scripts/manage-44-images.py build debian`，它调�
 
 ## 适配内容
 
-- 将 `modules.order` 列出的本次 ARM64 内核模块装入 `/lib/modules/4.4.35_hi3798mv2x/kernel/`，
-  校验 ELF 架构和 vermagic，并生成 `modules.dep` 等索引。
+- 4.4 配置按 `modules.order` 把本次 ARM64 内核模块装入
+  `/lib/modules/4.4.35_hi3798mv2x/kernel/`；6.12 配置把 SDK 模块快照装入
+  `/lib/modules/<6.12 版本>/kernel/drivers/histb612/`。两者都校验 ELF 架构和
+  vermagic，并生成 `modules.dep` 等索引。
 - `hisilicon-modules.service` 在 udev 启动及根文件系统重挂载后、sysinit 完成前，
   按 SDK 的运行时依赖顺序加载海思驱动。显示链上的必需模块失败时服务报错，
   其余模块失败会记录日志后继续。仅有 ELF 的 depends 列表不足以替代此顺序。
-  `current-kernel.conf` 使用 `/lib/modules/%v/kernel/drivers/common/hi_media.ko`
-  条件检查当前内核模块；6.12 缺少这些模块时跳过服务，4.4 的加载流程保留。
-  这不代表已经完成 6.12 的多媒体或 HDMI 驱动移植。
+  `current-kernel.conf` 用 `/lib/modules/%v/kernel/drivers/common/hi_media.ko` 或
+  `/lib/modules/%v/kernel/drivers/histb612/hi_media.ko` 作为触发条件，
+  当前内核两种布局都没有模块时跳过服务。
+- Debian 12 使用 usrmerge 布局（`/lib`、`/bin`、`/sbin` 为符号链接），适配脚本
+  按 `usr/lib`、`usr/bin`、`usr/sbin` 写入模块与索引。
 - 保留 Debian 的 systemd、udev、libc、DHCP 网络和账户设置；不复制 SDK 的
   BusyBox、旧 udev、动态库及系统级调优脚本。
 - tty1 在海思服务运行后显示 HDMI 登录提示；额外启用 ttyAMA0 串口登录。
@@ -134,6 +142,7 @@ Debian 网络：内核关闭 `CONFIG_ANDROID_PARANOID_NETWORK`，取消 Android 
 在 SDK 根目录修改内核后执行 `source ./env.sh`、`make linux -j$(nproc)`。
 生成的内核位于 `out/hi3798mv200/hi3798mv2dmo/image/emmc_image/hi_kernel.bin`，
 此配置修改只需烧入新的内核，无需重新打包 rootfs 或修改 bootargs。
+6.12 使用 SDK 的 `Makefile.6.12` 流程，产物位于 `out/hi3798mv200_6.12/tf-boardtest/`。
 
 ## TF 卡和 USB 存储自动挂载
 
@@ -204,6 +213,7 @@ systemctl restart removable-media-scan.service
 ## RTL8188FTV USB Wi-Fi（可选）
 
 板载 USB ID 为 `0bda:f179` 时，可使用 SDK 自带 RTL8188FU 驱动。
+该选项仅支持 4.4 内核配置；6.12 SDK 快照没有对应的驱动编译目标。
 在完成前述内核构建和 rootfs 提取后，执行：
 
 ```bash
@@ -251,7 +261,8 @@ iw dev wlan0 scan
  gstreamer1.0-plugins-bad gstreamer1.0-alsa gstreamer1.0-libav`。
 缺少这些运行时插件，即使播放器私有 ELF 依赖检查通过，也可能立即播放失败。
 
-当 SDK 配置启用 `CFG_HI_SND_ALSA_AO_SUPPORT=y` 时，适配脚本选用单独构建的
+4.4 配置在 SDK 启用 `CFG_HI_SND_ALSA_AO_SUPPORT=y` 时，适配脚本选用单独构建的
 `obj64/source/msp/drv/aiao/aiao_v1_1/hi_aiao.ko`，检查其包含 `AO_ALSA_ModInit`，
 再沿用原有架构和 vermagic 校验。内核构建目录中较早生成的同名模块可能不包含 ALSA。
+6.12 配置直接使用 SDK 模块快照中的 `hi_aiao.ko`，该快照在构建时已启用 ALSA 输出。
 启动后 `cat /proc/asound/cards` 应显示 `HISI-AIAO`，仅出现 USB 遥控器录音声卡不足以播放声音。

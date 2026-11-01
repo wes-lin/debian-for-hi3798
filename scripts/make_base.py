@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a Debian 9 ARM64 base image directly from signed Debian packages."""
+"""Create a Debian 12 ARM64 base image directly from signed Debian packages."""
 
 import argparse
 from datetime import datetime, timezone
@@ -32,14 +32,18 @@ def run(*args, **kwargs):
 
 def load_config(path):
     config = json.loads(path.read_text())
-    if config.get("suite") != "stretch" or config.get("architecture") != "arm64":
-        raise ValueError("this profile reproduces Debian stretch/arm64 for the SDK 4.4 kernel")
+    if config.get("suite") != "bookworm" or config.get("architecture") != "arm64":
+        raise ValueError("this profile reproduces Debian bookworm/arm64 for the SDK 6.12 kernel")
     hostname = config["hostname"]
     if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", hostname):
         raise ValueError("invalid hostname")
     for key in ("mirror", "security_mirror"):
         if not re.fullmatch(r"https?://[^\s]+", config[key]):
             raise ValueError("invalid archive URL: " + key)
+    components = config.get("components", ["main"])
+    if (not components or
+            not all(re.fullmatch(r"[a-z][a-z0-9-]*", name) for name in components)):
+        raise ValueError("invalid package components")
     if not re.fullmatch(r"[a-zA-Z0-9_./+-]+", config["timezone"]) or ".." in config["timezone"]:
         raise ValueError("invalid timezone")
     if not re.fullmatch(r"[a-zA-Z0-9_.@-]+", config["locale"]):
@@ -91,9 +95,10 @@ def configure(root, config):
     hostname = config["hostname"]
     write(root, "/etc/hostname", hostname + "\n")
     write(root, "/etc/hosts", f"127.0.0.1 localhost\n127.0.1.1 {hostname}\n::1 localhost ip6-localhost ip6-loopback\n")
+    components = " ".join(config.get("components", ["main"]))
     write(root, "/etc/apt/sources.list",
-          f"deb {config['mirror']} stretch main contrib non-free\n"
-          f"deb {config['security_mirror']} stretch/updates main contrib non-free\n")
+          f"deb {config['mirror']} {config['suite']} {components}\n"
+          f"deb {config['security_mirror']} {config['suite']}-security {components}\n")
     write(root, "/etc/apt/apt.conf.d/99archive", 'Acquire::Check-Valid-Until "false";\n')
     write(root, "/etc/network/interfaces", "auto lo\niface lo inet loopback\nsource-directory /etc/network/interfaces.d\n")
     write(root, "/etc/network/interfaces.d/eth0", "auto eth0\niface eth0 inet dhcp\n")
@@ -163,7 +168,7 @@ def build(args, config, foreign):
         # Prevent maintainer scripts from starting host-visible services.
         root.mkdir()
         write(root, "/usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n", 0o755)
-        run(*command, "stretch", root, config["mirror"])
+        run(*command, config["suite"], root, config["mirror"])
         if foreign:
             shutil.copy2(shutil.which("qemu-aarch64-static"), root / "usr/bin/qemu-aarch64-static")
         for directory in ("proc", "dev"):
@@ -211,7 +216,7 @@ def build(args, config, foreign):
         write(root, "/etc/machine-id", "")
         link(root, "/var/lib/dbus/machine-id", "/etc/machine-id")
         write(root, "/etc/resolv.conf", "# Populated by DHCP on the device.\n")
-        image = workspace / "stretch-arm64.img"
+        image = workspace / f"{config['suite']}-arm64.img"
         with image.open("wb") as target:
             target.truncate(args.size_mib * 1024 * 1024)
         run("mkfs.ext4", "-F", "-b", "4096", "-I", "256", "-m", "1",
@@ -243,7 +248,7 @@ def build(args, config, foreign):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=PROJECT / "configs/base/stretch.json")
+    parser.add_argument("--config", type=Path, default=PROJECT / "configs/base/bookworm.json")
     parser.add_argument("--work-root", type=Path, default=Path(os.environ.get("HISTB_WORK_ROOT", PROJECT.parent)))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--keyring", type=Path, default=Path("/usr/share/keyrings/debian-archive-keyring.gpg"))
@@ -256,8 +261,9 @@ def main():
     try:
         args.work_root = args.work_root.resolve()
         args.config = args.config.resolve()
-        args.output = (args.output or args.work_root / "artifacts/debian-base/stretch-arm64.img").resolve()
         config = load_config(args.config)
+        args.output = (args.output or args.work_root / "artifacts/debian-base" /
+                       f"{config['suite']}-arm64.img").resolve()
         if args.size_mib < 500:
             raise ValueError("use at least 500 MiB")
         if args.plan:
@@ -267,11 +273,11 @@ def main():
         if errors:
             raise RuntimeError("\n".join(errors))
         if args.check:
-            print("Host prerequisites and stretch/arm64 profile: OK")
+            print("Host prerequisites and bookworm/arm64 profile: OK")
             return
         if args.check_archive:
             with tempfile.TemporaryDirectory(prefix="debian-archive-check-") as temporary:
-                result = run(*bootstrap_command(config, args.keyring), "--print-debs", "stretch",
+                result = run(*bootstrap_command(config, args.keyring), "--print-debs", config["suite"],
                              Path(temporary) / "target", config["mirror"], capture_output=True, text=True)
                 print(result.stderr, end="")
                 print("Archive signatures and ARM64 package resolution: OK")

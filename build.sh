@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the Debian image using the external SDK's 4.4 artifacts.
+# Build the Debian image using the external SDK artifacts.
 set -euo pipefail
 PROJECT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [ "${1:-}" = --from-base ]; then

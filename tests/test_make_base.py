@@ -12,14 +12,17 @@ spec.loader.exec_module(base)
 
 
 class BaseConfigurationTests(unittest.TestCase):
-    def test_explicit_packages_match_original_image(self):
-        config = base.load_config(PROJECT / "configs/base/stretch.json")
-        original = {line.split()[0] for line in (PROJECT / "docs/original-packages.txt").read_text().splitlines()}
-        self.assertFalse(set(config["packages"]) - original)
+    def test_profile_targets_bookworm_arm64(self):
+        config = base.load_config(PROJECT / "configs/base/bookworm.json")
+        self.assertEqual(config["suite"], "bookworm")
+        self.assertEqual(config["architecture"], "arm64")
+        self.assertIn("main", config["components"])
+        self.assertIn("kmod", config["packages"])
+        self.assertEqual(len(config["packages"]), len(set(config["packages"])))
         self.assertEqual(config["locale"], "C.UTF-8")
 
     def test_boot_and_ssh_configuration(self):
-        config = base.load_config(PROJECT / "configs/base/stretch.json")
+        config = base.load_config(PROJECT / "configs/base/bookworm.json")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             base.configure(root, config)
@@ -32,10 +35,10 @@ class BaseConfigurationTests(unittest.TestCase):
             self.assertTrue((root / "etc/systemd/system/multi-user.target.wants/ssh.service").is_symlink())
             self.assertIn("iface eth0 inet dhcp", (root / "etc/network/interfaces.d/eth0").read_text())
             self.assertNotIn("/dev/mmcblk", (root / "etc/fstab").read_text())
-            self.assertIn("stretch/updates", (root / "etc/apt/sources.list").read_text())
+            self.assertIn("bookworm-security", (root / "etc/apt/sources.list").read_text())
 
     def test_rejects_invalid_profile_before_bootstrap(self):
-        config = base.load_config(PROJECT / "configs/base/stretch.json")
+        config = base.load_config(PROJECT / "configs/base/bookworm.json")
         for key, value in (("hostname", "test\nroot"), ("timezone", "../../etc/passwd"),
                            ("mirror", "http://example.test/\ninjected"),
                            ("packages", ["openssh-server;bad"]), ("architecture", "armhf")):

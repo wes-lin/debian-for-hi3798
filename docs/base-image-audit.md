@@ -1,5 +1,8 @@
 # 原始 Debian 镜像只读检查
 
+> 历史记录：本文检查的是迁移前的 Debian 9 (stretch) 原始镜像。当前工程默认
+> 制作 Debian 12 (bookworm) 基础镜像，见 `docs/from-packages.md`。
+
 检查对象为原始 `rootfs.img`，不是后来注入 SDK 模块和 overlay 的镜像。
 原文件已按要求删除；删除前保存了 `docs/original-packages.txt` 软件包版本清单。
 SHA256：`bd33b5136e98cdc12a50c7d4a655a60a3c1f5d31007d01e346da60cb069dc5bb`。

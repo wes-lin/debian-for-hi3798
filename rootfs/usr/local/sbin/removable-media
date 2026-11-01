@@ -1,5 +1,5 @@
 #!/bin/bash
-# Debian 9/systemd 232 compatible. Invoked by device-bound systemd services.
+# Keeps systemd 232 features only; runs on Debian 12 bookworm (systemd 252).
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 MOUNT_ROOT=/mnt/media

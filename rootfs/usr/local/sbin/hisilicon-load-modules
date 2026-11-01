@@ -4,9 +4,26 @@
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
-expected=4.4.35_hi3798mv2x
-if [ "$(uname -r)" != "$expected" ]; then
-    echo "HiSilicon modules require $expected; running $(uname -r)" >&2
+
+release=$(uname -r)
+case "$release" in
+    4.4.35_hi3798mv2x)
+        profile=4.4
+        module_dir=/lib/modules/$release/kernel
+        ;;
+    6.12.*)
+        # The SDK 6.12 snapshot ships only the media modules; SPI/I2C/GPIO and
+        # the storage stack are built into the kernel.
+        profile=6.12
+        module_dir=/lib/modules/$release/kernel/drivers/histb612
+        ;;
+    *)
+        echo "HiSilicon modules are not available for kernel $release" >&2
+        exit 1
+        ;;
+esac
+if [ ! -d "$module_dir" ]; then
+    echo "HiSilicon: module directory is missing: $module_dir" >&2
     exit 1
 fi
 
@@ -22,30 +39,49 @@ load_module()
     fi
 }
 
-load_module required hi_media
-load_module required hi_mmz
-load_module required hi_common
-load_module required hi_pdm
-load_module required hi_pq
-load_module required hi_cipher
-load_module required hi_hdmi
-load_module required hi_vou
-load_module optional hi_gpio
-load_module optional hi_gpio_i2c i2cmode=2
-load_module optional hi_i2c
-load_module required hi_tde
-for module in hi_otp hi_demux hi_adec hi_vfmw hi_vpss hi_vdec hi_adsp hi_aiao hi_sync hi_pvr hi_mce hi_tuner; do
-    load_module optional "$module"
-done
-load_module required hi_fb
+if [ "$profile" = 4.4 ]; then
+    load_module required hi_media
+    load_module required hi_mmz
+    load_module required hi_common
+    load_module required hi_pdm
+    load_module required hi_pq
+    load_module required hi_cipher
+    load_module required hi_hdmi
+    load_module required hi_vou
+    load_module optional hi_gpio
+    load_module optional hi_gpio_i2c i2cmode=2
+    load_module optional hi_i2c
+    load_module required hi_tde
+    for module in hi_otp hi_demux hi_adec hi_vfmw hi_vpss hi_vdec hi_adsp hi_aiao hi_sync hi_pvr hi_mce hi_tuner; do
+        load_module optional "$module"
+    done
+    load_module required hi_fb
 
-for module in mali hi_dbe hi_ir hi_jpeg hi_jpge hi_png hi_advca hi_venc hi_aenc hi_keyled hi_sci hi_vi hi_pmoc ehci_platform ohci_platform xhci_plat_hcd libahci libahci_platform ahci_platform; do
-    load_module optional "$module"
-done
+    for module in mali hi_dbe hi_ir hi_jpeg hi_jpge hi_png hi_advca hi_venc hi_aenc hi_keyled hi_sci hi_vi hi_pmoc ehci_platform ohci_platform xhci_plat_hcd libahci libahci_platform ahci_platform; do
+        load_module optional "$module"
+    done
+else
+    load_module required hi_media
+    load_module required hi_mmz
+    load_module required hi_common
+    load_module required hi_pdm
+    load_module required hi_pq
+    load_module required hi_hdmi
+    load_module required hi_vou
+    load_module required hi_tde
+    for module in hi_vfmw hi_vpss hi_vdec hi_adsp hi_aiao hi_adec; do
+        load_module optional "$module"
+    done
+    load_module required hi_fb
+fi
 
 # devtmpfs/udev create device nodes. Do not overwrite Debian's /dev setup.
 if [ ! -d /sys/class/graphics/fb0 ]; then
-    echo "HiSilicon: framebuffer fb0 was not registered" >&2
-    exit 1
+    if [ "$profile" = 4.4 ]; then
+        echo "HiSilicon: framebuffer fb0 was not registered" >&2
+        exit 1
+    fi
+    echo "HiSilicon: framebuffer fb0 is not registered yet; check the 6.12 display path" >&2
+else
+    echo "HiSilicon: framebuffer ready ($(cat /sys/class/graphics/fb0/name))"
 fi
-echo "HiSilicon: framebuffer ready ($(cat /sys/class/graphics/fb0/name))"
