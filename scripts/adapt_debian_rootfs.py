@@ -44,14 +44,14 @@ def digest(path):
 def kernel_profile(name):
     """Select the SDK kernel build, module snapshot and flash artifacts.
 
-    6.12 is the active profile. The defaults point at the current
-    board-validated snapshot; override them with HISTB_612_* when the SDK
+    6.12 is the active profile. The defaults point at the current SDK build
+    snapshot (final-boardtest); override them with HISTB_612_* when the SDK
     publishes a newer one. The 4.4 profile is retained for legacy images.
     """
     if name == "6.12":
         kernel_build = Path(os.environ.get("HISTB_612_KERNEL", SNAP612 / "media-probe/kernel")).resolve()
-        modules = Path(os.environ.get("HISTB_612_MODULES", SNAP612 / "video-boardtest/modules")).resolve()
-        images = Path(os.environ.get("HISTB_612_IMAGES", SNAP612 / "tf-boardtest")).resolve()
+        modules = Path(os.environ.get("HISTB_612_MODULES", SNAP612 / "final-boardtest/modules")).resolve()
+        images = Path(os.environ.get("HISTB_612_IMAGES", SNAP612 / "final-boardtest")).resolve()
         for label, path in (("kernel build", kernel_build), ("module snapshot", modules),
                             ("flash artifacts", images)):
             if not path.is_dir():
@@ -129,7 +129,7 @@ def main():
     parser.add_argument("--raw-output", type=Path, default=WORK_ROOT / "build/debian/rootfs-adapted.img")
     parser.add_argument("--slim", action="store_true", help="Trim APT caches, unused translations and documentation")
     parser.add_argument("--with-rtl8188fu", action="store_true",
-                        help="Build and install the RTL8188FTV USB Wi-Fi driver for the current ARM64 kernel")
+                        help="4.4: build the external RTL8188FTV driver; 6.12: require the in-tree rtl8xxxu driver")
     args = parser.parse_args()
     original, tree, output = args.image.resolve(), args.tree.resolve(), args.output.resolve()
     if not original.is_file():
@@ -228,16 +228,21 @@ def main():
             module_sources = [(relative, alsa_module if relative.name == "hi_aiao.ko" else source)
                               for relative, source in module_sources]
         if args.with_rtl8188fu:
-            if not profile["legacy_4_4"]:
-                raise SystemExit("--with-rtl8188fu is only supported by the legacy 4.4 kernel profile;"
-                                 " the SDK 6.12 snapshot has no matching driver target")
-            if "CONFIG_CFG80211=m" not in (kernel_build / ".config").read_text().splitlines():
-                raise SystemExit("RTL8188FU requires CONFIG_CFG80211=m in this kernel build")
-            driver = workspace / "rtl8188fu"
-            run("make", "-C", SDK, "-f", "rtl8188fu.mak", "HISI_LINUX_ENV=ok",
-                "RTL8188FU_BUILD_DIR=" + str(driver), "-j" + str(int(os.environ.get("RTL8188FU_JOBS", "8"))),
-                "rtl8188fu")
-            module_sources.append((Path("drivers/net/wireless/rtl8188fu/rtl8188fu.ko"), driver / "rtl8188fu.ko"))
+            if profile["legacy_4_4"]:
+                if "CONFIG_CFG80211=m" not in (kernel_build / ".config").read_text().splitlines():
+                    raise SystemExit("RTL8188FU requires CONFIG_CFG80211=m in this kernel build")
+                driver = workspace / "rtl8188fu"
+                run("make", "-C", SDK, "-f", "rtl8188fu.mak", "HISI_LINUX_ENV=ok",
+                    "RTL8188FU_BUILD_DIR=" + str(driver), "-j" + str(int(os.environ.get("RTL8188FU_JOBS", "8"))),
+                    "rtl8188fu")
+                module_sources.append((Path("drivers/net/wireless/rtl8188fu/rtl8188fu.ko"), driver / "rtl8188fu.ko"))
+            else:
+                # Linux 6.12 ships rtl8xxxu in-tree; it covers RTL8188FU USB devices
+                # and is built into the kernel image, so no external module is added.
+                if "CONFIG_RTL8XXXU=y" not in (kernel_build / ".config").read_text().splitlines():
+                    raise SystemExit("--with-rtl8188fu with the 6.12 profile requires CONFIG_RTL8XXXU=y"
+                                     " in the selected kernel build")
+                print("6.12 profile: RTL8188FU uses the in-tree rtl8xxxu driver (CONFIG_RTL8XXXU=y)")
         for relative, module in module_sources:
             with module.open("rb") as binary:
                 header = binary.read(20)
@@ -255,7 +260,7 @@ def main():
             source = kernel_build / name
             if source.is_file():
                 put(module_dir + "/" + name, source=source)
-        if args.with_rtl8188fu:
+        if args.with_rtl8188fu and profile["legacy_4_4"]:
             order = overlay / module_dir / "modules.order"
             order.write_text(order.read_text().rstrip() + "\nkernel/drivers/net/wireless/rtl8188fu/rtl8188fu.ko\n")
         if usr_merge and not (overlay / "lib").exists():
@@ -275,9 +280,13 @@ def main():
                 relative = source.relative_to(rootfs)
                 mode = 0o755 if relative.parent in executable_dirs else 0o644
                 put(str(relative), source=source, mode=mode)
-        for dependency in ("/bin/bash", "/usr/bin/flock", "/usr/bin/timeout", "/usr/bin/sha256sum", "/bin/mount", "/bin/umount", "/bin/findmnt", "/sbin/udevadm"):
-            if not image_exists(dependency):
-                raise SystemExit("Removable media runtime dependency missing from image: " + dependency)
+        # Debian 12 moved udevadm from /sbin to /usr/bin; accept either layout.
+        runtime_tools = (("/bin/bash",), ("/usr/bin/flock",), ("/usr/bin/timeout",),
+                         ("/usr/bin/sha256sum",), ("/bin/mount",), ("/bin/umount",),
+                         ("/bin/findmnt",), ("/sbin/udevadm", "/usr/bin/udevadm"))
+        for candidates in runtime_tools:
+            if not any(image_exists(path) for path in candidates):
+                raise SystemExit("Removable media runtime dependency missing from image: " + candidates[0])
         put("boot/config-" + release, source=kernel_build / ".config")
         put("boot/System.map-" + release, source=kernel_build / "System.map")
         fstab = image_text("/etc/fstab")

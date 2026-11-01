@@ -41,7 +41,7 @@ bash ./build.sh
 
 两项路径默认分别为本工程同级的 `HiSTBLinuxV100R005C00SPC060-6.12` 和本工程父目录。
 6.12 默认读取 SDK 的
-`out/hi3798mv200_6.12/{media-probe/kernel,video-boardtest/modules,tf-boardtest}`，
+`out/hi3798mv200_6.12/{media-probe/kernel,final-boardtest/modules,final-boardtest}`，
 可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 覆盖。
 需要旧内核时使用 `bash build.sh --kernel-profile 4.4`，它读取 4.4 内核构建目录。
 提取树不存在时自动从基础镜像提取，SDK 的 `mkbootargs` 工具路径由脚本设置。
@@ -68,6 +68,22 @@ bash ./build.sh
 制作过程校验基础镜像未被修改，SDK 的 `emmc_image` 仅用于提供板级产物。
 完整包在校验完成后替换 `artifacts/debian/`，失败时保留上次成功发布的目录。
 目录中的 `SHA256SUMS` 可用 `sha256sum -c SHA256SUMS` 校验。
+
+## 6.12 内核与无线
+
+SDK 侧最终快照由
+`HiSTBLinuxV100R005C00SPC060-6.12/scripts/kernel612-final-package.sh`
+生成，输出到 `out/hi3798mv200_6.12/final-boardtest/`：
+
+- `hi_kernel.bin`：BL31 + `uImage` 的 FIP，BL33 对齐到 2 MiB；
+- `uImage`：ARM64 `Image` 按 `_kernel_size_le` 补齐后追加 `hi3798mv200-media.dtb`；
+- `modules/`：15 个厂商媒体/音频模块，均校验 AArch64 ELF、vermagic 和未解析符号；
+- `Image`、DTB、`kernel.config`、`System.map` 与 SHA256 清单。
+
+内核 6.12 已内建 MV200 USB2 PHY、EHCI/OHCI、CFG80211/MAC80211 和 `rtl8xxxu`。
+RTL8188FU 类 USB 无线网卡由内核自带的 `rtl8xxxu` 驱动（`CONFIG_RTL8XXXU=y`），
+不再编译 2017 年的外部 `rtl8188fu.ko`；`--with-rtl8188fu` 在 6.12 下只校验该配置。
+历史上板测试产物仍保留在 `tf-boardtest/`，新镜像默认使用 `final-boardtest/`。
 
 ## 适配内容
 
@@ -142,7 +158,8 @@ Debian 网络：内核关闭 `CONFIG_ANDROID_PARANOID_NETWORK`，取消 Android 
 在 SDK 根目录修改内核后执行 `source ./env.sh`、`make linux -j$(nproc)`。
 生成的内核位于 `out/hi3798mv200/hi3798mv2dmo/image/emmc_image/hi_kernel.bin`，
 此配置修改只需烧入新的内核，无需重新打包 rootfs 或修改 bootargs。
-6.12 使用 SDK 的 `Makefile.6.12` 流程，产物位于 `out/hi3798mv200_6.12/tf-boardtest/`。
+6.12 使用 SDK 的 `Makefile.6.12` 流程，最终快照位于
+`out/hi3798mv200_6.12/final-boardtest/`（`hi_kernel.bin`、`uImage`、DTB 和 15 个模块）。
 
 ## TF 卡和 USB 存储自动挂载
 

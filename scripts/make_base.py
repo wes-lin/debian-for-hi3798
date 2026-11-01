@@ -161,6 +161,39 @@ def build(args, config, foreign):
     root = workspace / "rootfs"
     mounts = []
     succeeded = False
+
+    def attached(mountpoint):
+        """Report whether mountpoint is a mount point, including bind mounts."""
+        target = str(mountpoint)
+        with open("/proc/self/mountinfo", encoding="utf-8") as table:
+            return any(line.split()[4] == target for line in table if len(line.split()) > 4)
+
+    def attach_mounts():
+        """Mount /proc and /dev unless they are already attached."""
+        for directory in ("proc", "dev"):
+            mountpoint = root / directory
+            mountpoint.mkdir(exist_ok=True)
+            if attached(mountpoint):
+                continue
+            if directory == "proc":
+                run("mount", "-t", "proc", "proc", mountpoint)
+            else:
+                run("mount", "--bind", "/dev", mountpoint)
+            mounts.append(mountpoint)
+
+    def detach_mounts():
+        """Unmount tracked mount points; report the ones that stay attached."""
+        failed, remaining = [], []
+        while mounts:
+            mountpoint = mounts.pop()
+            if not attached(mountpoint):
+                continue
+            if subprocess.run(["umount", str(mountpoint)]).returncode:
+                failed.append(str(mountpoint))
+                remaining.append(mountpoint)
+        mounts.extend(remaining)
+        return failed
+
     try:
         command = bootstrap_command(config, args.keyring)
         if foreign:
@@ -171,16 +204,12 @@ def build(args, config, foreign):
         run(*command, config["suite"], root, config["mirror"])
         if foreign:
             shutil.copy2(shutil.which("qemu-aarch64-static"), root / "usr/bin/qemu-aarch64-static")
-        for directory in ("proc", "dev"):
-            mountpoint = root / directory
-            mountpoint.mkdir(exist_ok=True)
-            if directory == "proc":
-                run("mount", "-t", "proc", "proc", mountpoint)
-            else:
-                run("mount", "--bind", "/dev", mountpoint)
-            mounts.append(mountpoint)
+        attach_mounts()
         if foreign:
             run("chroot", root, "/debootstrap/debootstrap", "--second-stage")
+        # debootstrap releases the chroot's /proc and /dev when its second stage
+        # finishes, so re-attach them before the remaining chroot work.
+        attach_mounts()
         shutil.copyfile("/etc/resolv.conf", root / "etc/resolv.conf")
         configure(root, config)
         environment = os.environ.copy()
@@ -200,9 +229,9 @@ def build(args, config, foreign):
         packages = run("chroot", root, "/usr/bin/dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n",
                        capture_output=True, text=True).stdout
         run("chroot", root, "/usr/bin/apt-get", "clean", env=environment)
-        for mountpoint in reversed(mounts):
-            run("umount", mountpoint)
-        mounts.clear()
+        failed_mounts = detach_mounts()
+        if failed_mounts:
+            raise RuntimeError("chroot mount points are still attached: " + ", ".join(failed_mounts))
         for name in ("usr/sbin/policy-rc.d", "usr/bin/qemu-aarch64-static", "var/lib/systemd/random-seed"):
             (root / name).unlink(missing_ok=True)
         for key in (root / "etc/ssh").glob("ssh_host_*"):
@@ -234,10 +263,7 @@ def build(args, config, foreign):
         print("Base image:", args.output)
         print("SHA256:", metadata["sha256"])
     finally:
-        failed_mounts = []
-        for mountpoint in reversed(mounts):
-            if subprocess.run(["umount", str(mountpoint)]).returncode:
-                failed_mounts.append(str(mountpoint))
+        failed_mounts = detach_mounts()
         if failed_mounts:
             print("Unmount manually before removing workspace: " + ", ".join(failed_mounts), file=sys.stderr)
         if succeeded and not failed_mounts:

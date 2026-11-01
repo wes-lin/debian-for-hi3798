@@ -6,3 +6,4 @@
 /releases/
 __pycache__/
 *.pyc
+.snow/

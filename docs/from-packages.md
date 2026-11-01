@@ -25,6 +25,16 @@ sudo update-binfmts --enable qemu-aarch64
 配置文件为 `configs/base/bookworm.json`：主机名、软件源、时区、locale 和安装包
 列表均由此文件管理。`--plan` 可只查看制作计划。
 
+Ubuntu 自带的 `debian-archive-keyring` 可能早于 bookworm，debootstrap 会报
+`Release signed by unknown key (key id F8D2585B8783D481)`。此时下载 bookworm 版本
+的 keyring 并用 `--keyring` 指定：
+
+```sh
+curl -sSLO https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2023.3+deb12u2_all.deb
+dpkg-deb -x debian-archive-keyring_2023.3+deb12u2_all.deb /tmp/keyring
+sudo bash make-base.sh --keyring /tmp/keyring/usr/share/keyrings/debian-archive-keyring.gpg
+```
+
 ## 生成基础镜像
 
 ```sh
@@ -67,8 +77,8 @@ HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-6.12" bash build.sh
 
 ```text
 out/hi3798mv200_6.12/media-probe/kernel       # 内核构建目录（.config、System.map）
-out/hi3798mv200_6.12/video-boardtest/modules  # hi_* 模块快照
-out/hi3798mv200_6.12/tf-boardtest             # hi_kernel.bin 等烧录产物
+out/hi3798mv200_6.12/final-boardtest/modules  # hi_* 模块快照（15 个）
+out/hi3798mv200_6.12/final-boardtest          # hi_kernel.bin 等烧录产物
 ```
 
 可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 指向新的快照。
