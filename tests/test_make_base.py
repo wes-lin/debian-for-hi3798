@@ -40,9 +40,27 @@ class BaseConfigurationTests(unittest.TestCase):
             keygen = (root / "etc/systemd/system/histb-ssh-keygen.service").read_text()
             self.assertIn("Before=ssh.service", keygen)
             self.assertTrue((root / "etc/systemd/system/multi-user.target.wants/ssh.service").is_symlink())
-            self.assertIn("iface eth0 inet dhcp", (root / "etc/network/interfaces.d/eth0").read_text())
+            interfaces = (root / "etc/network/interfaces.d/eth0").read_text()
+            self.assertIn("allow-hotplug eth0", interfaces)
+            self.assertIn("iface eth0 inet dhcp", interfaces)
+            self.assertIn("source-directory /etc/network/interfaces.d",
+                          (root / "etc/network/interfaces").read_text())
+            link = (root / "etc/systemd/network/10-histb-eth0.link").read_text()
+            self.assertIn("OriginalName=eth0", link)
+            self.assertIn("Name=eth0", link)
             self.assertNotIn("/dev/mmcblk", (root / "etc/fstab").read_text())
             self.assertIn("bookworm-security", (root / "etc/apt/sources.list").read_text())
+
+    def test_static_rootfs_files_match_overlay(self):
+        """The base image must use the same files the adapter injects."""
+        config = base.load_config(PROJECT / "configs/base/bookworm.json")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base.configure(root, config)
+            for name in base.STATIC_ROOTFS_FILES:
+                with self.subTest(name=name):
+                    expected = (PROJECT / "rootfs" / name.lstrip("/")).read_text()
+                    self.assertEqual((root / name.lstrip("/")).read_text(), expected)
 
     def test_rejects_invalid_profile_before_bootstrap(self):
         config = base.load_config(PROJECT / "configs/base/bookworm.json")

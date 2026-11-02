@@ -105,8 +105,9 @@ bash build.sh --image /绝对路径/新基础镜像.img --tree /绝对路径/单
 ## 验证边界
 
 `--check` 检查主机依赖，`--check-archive` 实际验证归档签名和软件包解析；
-`tests/test_make_base.py` 检查网络、SSH、配置校验和设备身份生成流程。完整制作
-还会检查 sshd 配置与 ext4 文件系统，并保存软件包版本及镜像 SHA256。
+`tests/test_make_base.py` 检查网络、SSH、配置校验和设备身份生成流程，并校验
+基础镜像的网络静态文件与 `rootfs/` 覆盖层完全一致（两者共用同一份来源）。
+完整制作还会检查 sshd 配置与 ext4 文件系统，并保存软件包版本及镜像 SHA256。
 离线镜像完成后，仍需在设备上验证 systemd、SSH、联网和 HDMI（含 6.12 媒体模块加载）。
 
 实现参考：[Debian 官方 debootstrap/异架构安装说明](https://www.debian.org/releases/stable/arm64/apds03.en.html)。

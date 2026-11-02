@@ -1,0 +1,3 @@
+# Debian 12 udev may rename the onboard NIC to end0; see 10-histb-eth0.link.
+allow-hotplug eth0
+iface eth0 inet dhcp

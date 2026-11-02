@@ -17,6 +17,15 @@ import tempfile
 
 PROJECT = Path(__file__).resolve().parents[1]
 
+# Board-level network files shared with the adapter's static rootfs overlay.
+# They are copied from rootfs/ instead of being embedded here, so the base
+# image and the adapted image are generated from a single source.
+STATIC_ROOTFS_FILES = (
+    "/etc/network/interfaces",
+    "/etc/network/interfaces.d/eth0",
+    "/etc/systemd/network/10-histb-eth0.link",
+)
+
 
 def digest(path):
     result = hashlib.sha256()
@@ -89,7 +98,7 @@ def write(root, name, value, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         path.unlink()
-    path.write_text(value)
+    path.write_text(value, encoding="utf-8")
     path.chmod(mode)
 
 
@@ -109,8 +118,11 @@ def configure(root, config):
           f"deb {config['mirror']} {config['suite']} {components}\n"
           f"deb {config['security_mirror']} {config['suite']}-security {components}\n")
     write(root, "/etc/apt/apt.conf.d/99archive", 'Acquire::Check-Valid-Until "false";\n')
-    write(root, "/etc/network/interfaces", "auto lo\niface lo inet loopback\nsource-directory /etc/network/interfaces.d\n")
-    write(root, "/etc/network/interfaces.d/eth0", "auto eth0\niface eth0 inet dhcp\n")
+    for name in STATIC_ROOTFS_FILES:
+        source = PROJECT / "rootfs" / name.lstrip("/")
+        if not source.is_file():
+            raise ValueError("missing static rootfs file: " + str(source))
+        write(root, name, source.read_text(encoding="utf-8"))
     write(root, "/etc/fstab", "# Root entry is installed by the Hi3798MV200 image adapter.\n")
     write(root, "/etc/ssh/sshd_config", """Port 22
 Protocol 2

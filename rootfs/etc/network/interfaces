@@ -1,0 +1,5 @@
+# Loopback only. Board NICs are declared under interfaces.d/.
+# eth0 is brought up by udev/ifupdown-hotplug once the device appears.
+auto lo
+iface lo inet loopback
+source-directory /etc/network/interfaces.d

@@ -104,6 +104,13 @@ RTL8188FU 类 USB 无线网卡由内核自带的 `rtl8xxxu` 驱动（`CONFIG_RTL
   按 `usr/lib`、`usr/bin`、`usr/sbin` 写入模块与索引。
 - 保留 Debian 的 systemd、udev、libc、DHCP 网络和账户设置；不复制 SDK 的
   BusyBox、旧 udev、动态库及系统级调优脚本。
+- 网卡固定为 `eth0`：systemd 252 的 predictable naming 会把板载 GMAC 从
+  `eth0` 改名为 `end0`，导致 `networking.service` 因找不到 `eth0` 而失败。
+  `/etc/systemd/network/10-histb-eth0.link`（`10-` 前缀先于 `99-default.link`）
+  显式指定 `Name=eth0`，不依赖 bootargs；`/etc/network/interfaces.d/eth0`
+  使用 `allow-hotplug`，设备出现后再由 udev 触发 DHCP，避免启动时网卡
+  尚未就绪导致服务报错。这三个网络文件只在 `rootfs/` 维护一份，基础阶段
+  `make_base.py` 直接复制，基础镜像与适配镜像不会出现配置漂移。
 - tty1 在海思服务运行后显示 HDMI 登录提示；额外启用 ttyAMA0 串口登录。
   HDMI 启用仍依赖配套内核的 fbcon 和 `console=tty0`。
 - 添加 framebuffer 的 video 组权限；`/dev` 由内核 devtmpfs 和 Debian udev 管理。
@@ -134,6 +141,10 @@ rootfs 从 46 MiB 延伸到 eMMC 末尾，不再单独保留 others 分区。
 必须刷入本目录新生成的 `bootargs.bin`；旧的 `512M(rootfs),-(others)` 参数
 无法自动扩满 eMMC。
 
+网卡命名由 rootfs 内的 `/etc/systemd/network/10-histb-eth0.link` 固定为 `eth0`，
+不依赖 bootargs；网络修复只需刷新 `rootfs_debian_512M.ext4`。若同时替换了
+`bootargs.bin`，请确认它仍使用本目录生成的文件，避免回退到旧分区布局。
+
 本适配提供 framebuffer 内核日志和文本登录，不安装桌面或视频播放器。
 HDMI 输出模式沿用 fastboot/baseparam 的显示初始化。
 
@@ -141,6 +152,9 @@ HDMI 输出模式沿用 fastboot/baseparam 的显示初始化。
 
 ```sh
 uname -r
+ip -br link
+systemctl status networking.service
+journalctl -b -u networking.service
 systemctl status hisilicon-modules.service
 systemctl status resize2fs.service
 journalctl -b -u hisilicon-modules.service

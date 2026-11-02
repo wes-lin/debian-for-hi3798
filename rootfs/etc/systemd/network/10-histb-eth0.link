@@ -1,0 +1,5 @@
+# Keep the kernel-provided eth0 name so /etc/network/interfaces.d/eth0 applies.
+[Match]
+OriginalName=eth0
+[Link]
+Name=eth0
