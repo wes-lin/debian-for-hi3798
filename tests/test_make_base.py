@@ -21,6 +21,13 @@ class BaseConfigurationTests(unittest.TestCase):
         self.assertEqual(len(config["packages"]), len(set(config["packages"])))
         self.assertEqual(config["locale"], "C.UTF-8")
 
+    def test_profile_password_is_available_but_redacted(self):
+        config = base.load_config(PROJECT / "configs/base/bookworm.json")
+        self.assertTrue(config.get("root_password"))
+        public = base.public_config(config)
+        self.assertNotIn("root_password", public)
+        self.assertIn("root_password", config)
+
     def test_boot_and_ssh_configuration(self):
         config = base.load_config(PROJECT / "configs/base/bookworm.json")
         with tempfile.TemporaryDirectory() as temporary:
@@ -41,7 +48,8 @@ class BaseConfigurationTests(unittest.TestCase):
         config = base.load_config(PROJECT / "configs/base/bookworm.json")
         for key, value in (("hostname", "test\nroot"), ("timezone", "../../etc/passwd"),
                            ("mirror", "http://example.test/\ninjected"),
-                           ("packages", ["openssh-server;bad"]), ("architecture", "armhf")):
+                           ("packages", ["openssh-server;bad"]), ("architecture", "armhf"),
+                           ("root_password", "bad\nvalue")):
             with self.subTest(key=key), tempfile.TemporaryDirectory() as temporary:
                 path = Path(temporary) / "profile.json"
                 path.write_text(json.dumps(dict(config, **{key: value})))

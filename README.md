@@ -6,6 +6,9 @@
 
 输入为 `~/histb/artifacts/debian-base/bookworm-arm64.img`：Debian 12、ARM64、systemd，
 默认容量 500 MiB，由 `make-base.sh` 生成。旧 `rootfs.img` 已删除。
+root 密码固定取 `configs/base/bookworm.json` 的 `root_password`（当前为 `debian`），
+基础镜像和最终适配镜像都会写入该值；两个阶段都可用 `--root-password-file` 覆盖。
+该字段是明文，公开仓库请先改掉。
 适配默认使用 SDK 6.12 快照的内核和模块（`--kernel-profile 4.4` 可回退旧内核），
 烧写文件系统为 512 MiB，启动后自动扩到剩余 eMMC。
 

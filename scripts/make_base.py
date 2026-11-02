@@ -30,6 +30,11 @@ def run(*args, **kwargs):
     return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
 
 
+def public_config(config):
+    """Return the profile without credentials for plans and metadata."""
+    return {key: value for key, value in config.items() if key != "root_password"}
+
+
 def load_config(path):
     config = json.loads(path.read_text())
     if config.get("suite") != "bookworm" or config.get("architecture") != "arm64":
@@ -52,6 +57,10 @@ def load_config(path):
         raise ValueError("invalid package list")
     if config["locale"] != "C.UTF-8" and "locales" not in config["packages"]:
         raise ValueError("custom locale requires the locales package")
+    password = config.get("root_password")
+    if password is not None and (not isinstance(password, str) or not password
+                                 or any(ord(char) < 32 or ord(char) == 127 for char in password)):
+        raise ValueError("root_password must be a nonempty single line")
     return config
 
 
@@ -146,6 +155,8 @@ def build(args, config, foreign):
         raise RuntimeError("base creation needs root for chroot and filesystem ownership; run sudo bash make-base.sh")
     if args.root_password_file:
         password = args.root_password_file.read_text().removesuffix("\n")
+    elif config.get("root_password"):
+        password = config["root_password"]
     elif sys.stdin.isatty():
         password = getpass.getpass("New root password: ")
         if password != getpass.getpass("Repeat root password: "):
@@ -251,7 +262,7 @@ def build(args, config, foreign):
         run("mkfs.ext4", "-F", "-b", "4096", "-I", "256", "-m", "1",
             "-O", "^64bit,^metadata_csum", "-L", "rootfs", "-d", root, image)
         run("e2fsck", "-f", "-n", image)
-        metadata = {"created_utc": datetime.now(timezone.utc).isoformat(), "profile": config,
+        metadata = {"created_utc": datetime.now(timezone.utc).isoformat(), "profile": public_config(config),
                     "sha256": digest(image), "size_mib": args.size_mib,
                     "config_sha256": digest(args.config), "script_sha256": digest(Path(__file__))}
         image.chmod(0o644)
@@ -293,7 +304,8 @@ def main():
         if args.size_mib < 500:
             raise ValueError("use at least 500 MiB")
         if args.plan:
-            print(json.dumps({"profile": config, "output": str(args.output), "size_mib": args.size_mib}, indent=2))
+            print(json.dumps({"profile": public_config(config), "output": str(args.output),
+                              "size_mib": args.size_mib}, indent=2))
             return
         errors, foreign = prerequisites(args.keyring)
         if errors:

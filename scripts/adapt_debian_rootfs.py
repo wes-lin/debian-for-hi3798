@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import struct
@@ -89,6 +90,74 @@ def debian_bootargs(text):
     return text
 
 
+def fixed_root_password():
+    """Return the fixed root password from the base profile, if configured."""
+    profile = PROJECT / "configs/base/bookworm.json"
+    try:
+        password = json.loads(profile.read_text()).get("root_password")
+    except (OSError, ValueError):
+        return None
+    if password is None:
+        return None
+    if (not isinstance(password, str) or not password
+            or any(ord(char) < 32 or ord(char) == 127 for char in password)):
+        raise SystemExit("Invalid root_password in " + str(profile))
+    return password
+
+
+def root_password_hash(password):
+    """Hash a password as SHA-512 crypt with a stable salt for reproducibility."""
+    salt = hashlib.sha256(password.encode()).hexdigest()[:16]
+    result = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, "-stdin"],
+                            check=True, capture_output=True, text=True,
+                            input=password + "\n")
+    value = result.stdout.strip()
+    if not value.startswith("$6$"):
+        raise SystemExit("openssl did not produce a SHA-512 password hash")
+    return value
+
+
+def apply_root_password(image, workspace, password, tree=None):
+    """Rewrite /etc/shadow without mounting the image or running chroot."""
+    hashed = root_password_hash(password)
+    shadow = run("debugfs", "-R", "cat /etc/shadow", image,
+                 capture_output=True, text=True).stdout
+    lines, found = [], False
+    for line in shadow.splitlines():
+        fields = line.split(":")
+        if fields and fields[0] == "root":
+            fields[1] = hashed
+            found = True
+            line = ":".join(fields)
+        lines.append(line)
+    if not found:
+        raise SystemExit("/etc/shadow has no root entry")
+    content = "\n".join(lines) + "\n"
+    source = workspace / "rootfs-shadow"
+    source.write_text(content)
+    stat_text = run("debugfs", "-R", "stat /etc/shadow", image,
+                    capture_output=True, text=True).stdout
+    mode = re.search(r"Mode:\s+([0-7]+)", stat_text)
+    uid = re.search(r"User:\s+(\d+)", stat_text)
+    gid = re.search(r"Group:\s+(\d+)", stat_text)
+    permissions = (int(mode.group(1), 8) & 0o7777) if mode else 0o640
+    commands = ["rm /etc/shadow",
+                "write " + quote(source) + " /etc/shadow",
+                "set_inode_field /etc/shadow mode 0%o" % (stat.S_IFREG | permissions),
+                "set_inode_field /etc/shadow uid " + (uid.group(1) if uid else "0"),
+                "set_inode_field /etc/shadow gid " + (gid.group(1) if gid else "42")]
+    command_file = workspace / "debugfs-shadow.commands"
+    command_file.write_text("\n".join(commands) + "\n")
+    run("debugfs", "-w", "-f", command_file, image)
+    if hashed not in run("debugfs", "-R", "cat /etc/shadow", image,
+                         capture_output=True, text=True).stdout:
+        raise SystemExit("Failed to apply the fixed root password")
+    review = tree / "etc/shadow" if tree else None
+    if review and review.is_file() and not review.is_symlink():
+        review.write_text(content)
+        review.chmod(permissions)
+
+
 def pack(raw, image, block, blocks):
     runs = []
     zero = bytes(block)
@@ -130,7 +199,17 @@ def main():
     parser.add_argument("--slim", action="store_true", help="Trim APT caches, unused translations and documentation")
     parser.add_argument("--with-rtl8188fu", action="store_true",
                         help="4.4: build the external RTL8188FTV driver; 6.12: require the in-tree rtl8xxxu driver")
+    parser.add_argument("--root-password-file", type=Path,
+                        help="single-line password for the final image; overrides the profile")
     args = parser.parse_args()
+    if args.root_password_file:
+        root_password = args.root_password_file.read_text().removesuffix("\n")
+    else:
+        root_password = fixed_root_password()
+    if root_password is not None and (
+            not isinstance(root_password, str) or not root_password
+            or any(ord(char) < 32 or ord(char) == 127 for char in root_password)):
+        raise SystemExit("Invalid root password: expected one nonempty single line")
     original, tree, output = args.image.resolve(), args.tree.resolve(), args.output.resolve()
     if not original.is_file():
         raise SystemExit("Base image is missing: " + str(original)
@@ -140,7 +219,10 @@ def main():
         raise SystemExit("SDK is missing; set HISTB_SDK_ROOT to a built Hi3798MV200 SDK")
     os.environ["HISTB_SDK_ROOT"] = str(SDK)
     os.environ["PATH"] = str(SDK / "tools/linux/utils/bin") + os.pathsep + os.environ.get("PATH", "")
-    for utility in ("debugfs", "e2fsck", "resize2fs", "tune2fs", "depmod", "modinfo", "mkbootargs"):
+    utilities = ["debugfs", "e2fsck", "resize2fs", "tune2fs", "depmod", "modinfo", "mkbootargs"]
+    if root_password:
+        utilities.append("openssl")
+    for utility in utilities:
         if not shutil.which(utility):
             raise SystemExit("Required host tool is missing: " + utility)
     if not (tree / "lib/systemd/systemd").is_file():
@@ -319,6 +401,9 @@ def main():
                                         "optional_helpers": {name: image_exists("/sbin/" + name)
                                                              for name in ("mount.exfat", "mount.ntfs-3g")}},
                     "not_installed": ["SDK BusyBox/udev/libc", "prebuilt fusion.ko/tntfs.ko", "Docker binaries"]}
+        if root_password:
+            password_source = "--root-password-file" if args.root_password_file else "configs/base/bookworm.json"
+            manifest["root_password_policy"] = "fixed at adaptation time from " + password_source
         if args.slim:
             manifest["cleanup"] = {"entries": len(cleanup), "languages_retained": ["English", "Chinese", "C/POSIX"],
                                    "documentation_retained": ["copyright/license notices", "HiSilicon adaptation records"],
@@ -368,6 +453,8 @@ def main():
         for message in ("File not found", "already exists", "Could not", "Command not found", "Usage:", "No space left"):
             if message in log_text:
                 raise SystemExit("debugfs failed: inspect debugfs-adaptation.log")
+        if root_password:
+            apply_root_password(raw, workspace, root_password, tree)
         run("e2fsck", "-f", "-n", raw)
         if args.slim:
             zero_free_blocks(raw)

@@ -41,8 +41,14 @@ sudo bash make-base.sh --keyring /tmp/keyring/usr/share/keyrings/debian-archive-
 sudo bash make-base.sh
 ```
 
-脚本交互询问 root 密码。自动化环境可用 `--root-password-file /绝对路径/密码文件`
-传入单行密码；密码不写入日志、软件包清单和构建元数据。密码文件由调用者保管。
+root 密码来源优先级：`--root-password-file /绝对路径/密码文件` >
+`configs/base/bookworm.json` 的 `root_password`（当前固定为 `debian`）> 交互输入。
+适配阶段（`build.sh`）会用 `debugfs` 把 `/etc/shadow` 的 root 哈希再写一次，
+因此**最终烧录镜像**的密码以适配时读取的值为准：默认取同一份配置，
+也可给 `build.sh` 传 `--root-password-file` 覆盖。
+仓库配置里的固定密码便于直接复现同一固件，但属于**明文公开**，只适合内网或开发板；
+对外发布请改用 `--root-password-file`（密码文件放仓库外）或改用 SSH 公钥登录。
+无论来源如何，密码都不会写入日志、软件包清单、`--plan` 输出和构建元数据。
 需要 root 是因为 debootstrap、chroot 和文件 UID/GID 必须正确设置。
 
 默认生成：
