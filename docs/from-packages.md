@@ -88,6 +88,8 @@ out/hi3798mv200_6.12/final-boardtest          # hi_kernel.bin 等烧录产物
 ```
 
 可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 指向新的快照。
+6.12 内核版本号为 `6.12.0-histb`（`CONFIG_LOCALVERSION="-histb"`），
+适配后模块位于镜像的 `/usr/lib/modules/6.12.0-histb/kernel/drivers/histb612/`。
 需要旧内核时使用 `bash build.sh --kernel-profile 4.4`，它读取
 `out/hi3798mv200/hi3798mv2dmo` 的 4.4 内核构建目录和 `image/emmc_image` 产物。
 

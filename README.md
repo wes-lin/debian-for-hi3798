@@ -46,6 +46,8 @@ bash ./build.sh
 6.12 默认读取 SDK 的
 `out/hi3798mv200_6.12/{media-probe/kernel,final-boardtest/modules,final-boardtest}`，
 可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 覆盖。
+6.12 内核版本号固定为 `6.12.0-histb`（`CONFIG_LOCALVERSION="-histb"`，
+关闭 `CONFIG_LOCALVERSION_AUTO`），内核、模块和 rootfs 模块目录均使用该版本。
 需要旧内核时使用 `bash build.sh --kernel-profile 4.4`，它读取 4.4 内核构建目录。
 提取树不存在时自动从基础镜像提取，SDK 的 `mkbootargs` 工具路径由脚本设置。
 
@@ -83,6 +85,11 @@ SDK 侧最终快照由
 - `modules/`：15 个厂商媒体/音频模块，均校验 AArch64 ELF、vermagic 和未解析符号；
 - `Image`、DTB、`kernel.config`、`System.map` 与 SHA256 清单。
 
+内核版本字符串固定为 `6.12.0-histb`：`kernel.config` 使用
+`CONFIG_LOCALVERSION="-histb"` 且未设置 `CONFIG_LOCALVERSION_AUTO`，不再附带
+git 提交号和 `-dirty` 后缀。`Image`、15 个模块的 `vermagic`、`uImage` 和
+`hi_kernel.bin` 均由同一份配置生成，升级模块时须同步重建内核。
+
 内核 6.12 已内建 MV200 USB2 PHY、EHCI/OHCI、CFG80211/MAC80211 和 `rtl8xxxu`。
 RTL8188FU 类 USB 无线网卡由内核自带的 `rtl8xxxu` 驱动（`CONFIG_RTL8XXXU=y`），
 不再编译 2017 年的外部 `rtl8188fu.ko`；`--with-rtl8188fu` 在 6.12 下只校验该配置。
@@ -92,7 +99,7 @@ RTL8188FU 类 USB 无线网卡由内核自带的 `rtl8xxxu` 驱动（`CONFIG_RTL
 
 - 4.4 配置按 `modules.order` 把本次 ARM64 内核模块装入
   `/lib/modules/4.4.35_hi3798mv2x/kernel/`；6.12 配置把 SDK 模块快照装入
-  `/lib/modules/<6.12 版本>/kernel/drivers/histb612/`。两者都校验 ELF 架构和
+  `/lib/modules/6.12.0-histb/kernel/drivers/histb612/`。两者都校验 ELF 架构和
   vermagic，并生成 `modules.dep` 等索引。
 - `hisilicon-modules.service` 在 udev 启动及根文件系统重挂载后、sysinit 完成前，
   按 SDK 的运行时依赖顺序加载海思驱动。显示链上的必需模块失败时服务报错，
@@ -176,7 +183,8 @@ Debian 网络：内核关闭 `CONFIG_ANDROID_PARANOID_NETWORK`，取消 Android 
 生成的内核位于 `out/hi3798mv200/hi3798mv2dmo/image/emmc_image/hi_kernel.bin`，
 此配置修改只需烧入新的内核，无需重新打包 rootfs 或修改 bootargs。
 6.12 使用 SDK 的 `Makefile.6.12` 流程，最终快照位于
-`out/hi3798mv200_6.12/final-boardtest/`（`hi_kernel.bin`、`uImage`、DTB 和 15 个模块）。
+`out/hi3798mv200_6.12/final-boardtest/`（`hi_kernel.bin`、`uImage`、DTB 和 15 个模块），
+内核版本为 `6.12.0-histb`，模块安装到 `/lib/modules/6.12.0-histb/`。
 
 ## TF 卡和 USB 存储自动挂载
 
