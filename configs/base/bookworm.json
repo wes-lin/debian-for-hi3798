@@ -7,7 +7,12 @@
   "root_password": "debian",
   "mirror": "http://deb.debian.org/debian",
   "security_mirror": "http://security.debian.org/debian-security",
-  "components": ["main", "contrib", "non-free", "non-free-firmware"],
+  "components": [
+    "main",
+    "contrib",
+    "non-free",
+    "non-free-firmware"
+  ],
   "packages": [
     "systemd-sysv",
     "udev",
@@ -29,6 +34,10 @@
     "wget",
     "nano",
     "vim-tiny",
-    "rsyslog"
+    "rsyslog",
+    "iw",
+    "wpasupplicant",
+    "wireless-regdb",
+    "firmware-realtek"
   ]
 }

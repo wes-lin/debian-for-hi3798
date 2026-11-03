@@ -43,11 +43,18 @@ bash ./build.sh
 ```
 
 两项路径默认分别为本工程同级的 `HiSTBLinuxV100R005C00SPC060-6.12` 和本工程父目录。
-6.12 默认读取 SDK 的
-`out/hi3798mv200_6.12/{media-probe/kernel,final-boardtest/modules,final-boardtest}`，
-可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 覆盖。
-6.12 内核版本号固定为 `6.12.0-histb`（`CONFIG_LOCALVERSION="-histb"`，
-关闭 `CONFIG_LOCALVERSION_AUTO`），内核、模块和 rootfs 模块目录均使用该版本。
+6.12 默认读取 SDK 完整平台包：
+`out/hi3798mv200_6.12/platform/bookworm/media-probe/kernel` 与
+`platform/bookworm/kernel-candidate/`（内核、15 个媒体模块、3 个 GPU 模块、
+xHCI 等内核模块及 RTL8188FU 固件）。先在 SDK 目录运行：
+
+```bash
+make -f Makefile.6.12
+```
+
+默认目标和 `kernel612`/`kernel612_fip` 都构建完整平台，版本为 `6.12.0-histb`。
+`HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 可覆盖输入，
+但必须提供完整配套产物；缺少 GPU/xHCI/固件会拒绝生成镜像。
 需要旧内核时使用 `bash build.sh --kernel-profile 4.4`，它读取 4.4 内核构建目录。
 提取树不存在时自动从基础镜像提取，SDK 的 `mkbootargs` 工具路径由脚本设置。
 
@@ -76,24 +83,41 @@ bash ./build.sh
 
 ## 6.12 内核与无线
 
-SDK 侧最终快照由
-`HiSTBLinuxV100R005C00SPC060-6.12/scripts/kernel612-final-package.sh`
-生成，输出到 `out/hi3798mv200_6.12/final-boardtest/`：
+SDK 默认使用 `hi3798mv200-media-wifi.dtb`：包含已验证的 192 MiB
+媒体池、Mali-450 节点，以及第三路 INNO USB2 PHY/xHCI。
+使用内核 `rtl8xxxu` 驱动 RTL8188FU，不编译旧外置无线驱动。
+默认先只启用该端口的 USB2 high-speed，未启用 SuperSpeed/SATA 复用变更。
 
-- `hi_kernel.bin`：BL31 + `uImage` 的 FIP，BL33 对齐到 2 MiB；
-- `uImage`：ARM64 `Image` 按 `_kernel_size_le` 补齐后追加 `hi3798mv200-media.dtb`；
-- `modules/`：15 个厂商媒体/音频模块，均校验 AArch64 ELF、vermagic 和未解析符号；
-- `Image`、DTB、`kernel.config`、`System.map` 与 SHA256 清单。
+SDK 打包目录包含：`hi_kernel.bin`、`uImage`、DTB、配置、
+`modules/`（媒体）、`gpu/`、`in-tree/`、`firmware/`、源码差异和 SHA256 清单。
+默认原生内核模块、媒体和 GPU 模块统一安装到 `/lib/modules/6.12.0-histb/`，
+生成 depmod 索引；开机按依赖顺序加载媒体、GPU 和 xHCI。
+大体积源码和构建输出继续留在 SDK 中，Debian 工程不依赖 HisiELEC 测试目录。
 
-内核版本字符串固定为 `6.12.0-histb`：`kernel.config` 使用
-`CONFIG_LOCALVERSION="-histb"` 且未设置 `CONFIG_LOCALVERSION_AUTO`，不再附带
-git 提交号和 `-dirty` 后缀。`Image`、15 个模块的 `vermagic`、`uImage` 和
-`hi_kernel.bin` 均由同一份配置生成，升级模块时须同步重建内核。
+基础 rootfs 默认安装 `iw`、`wpasupplicant`、`wireless-regdb`、
+`firmware-realtek`；额外将固定版本、校验后的 `rtl8188fufw.bin` 及其许可证注入镜像。
+Bookworm 自带的 firmware-realtek 不含这个特定文件，因此两者都保留。
+旧基础镜像没有无线工具时，适配器会明确报错，需要使用更新后的基础配置重建，
+不能只重新执行适配脚本。现有基础文件不被自动覆盖，可另建：
 
-内核 6.12 已内建 MV200 USB2 PHY、EHCI/OHCI、CFG80211/MAC80211 和 `rtl8xxxu`。
-RTL8188FU 类 USB 无线网卡由内核自带的 `rtl8xxxu` 驱动（`CONFIG_RTL8XXXU=y`），
-不再编译 2017 年的外部 `rtl8188fu.ko`；`--with-rtl8188fu` 在 6.12 下只校验该配置。
-历史上板测试产物仍保留在 `tf-boardtest/`，新镜像默认使用 `final-boardtest/`。
+```bash
+sudo bash make-base.sh --output "$HOME/histb/artifacts/debian-base/bookworm-arm64-gpu-wifi.img"
+bash build.sh --image "$HOME/histb/artifacts/debian-base/bookworm-arm64-gpu-wifi.img"
+```
+
+主机须使用有效的 Debian archive keyring，必要时通过 `--keyring` 指定已验证的密钥环。
+构建始终校验仓库签名，不使用跳过认证的选项。
+默认镜像提供网卡识别、扫描及连接工具，不包含任何私人 SSID/密码，
+也不自动连接未知热点。热点凭据应在安装后写入权限为 0600 的 wpa_supplicant 配置。
+实际无线接口名称用 `iw dev` 查询；不将测试板 MAC 地址硬编码进通用镜像。
+
+本轮 SDK 默认完整包已成功构建，163 个模块与内核版本一致，
+GPU/xHCI DT 节点及固件、整包校验通过。更新后的 Debian 依赖列表已通过
+签名验证的软件包解析。当前主机无免密 sudo，尚未重新生成含新增依赖的完整基础镜像；
+对旧基础镜像的适配已确认会明确拒绝，而不是输出缺少无线工具的成品。
+板上运行验证来自同一驱动实现的 `6.12.0-hisielec-wifi`：识别、扫描、
+WPA2 连接、DHCP、无线 DNS/HTTPS、两轮重连及短视频共存通过。
+新生成的 `6.12.0-histb` 默认整包尚未刷板，不混写为已上板通过。
 
 ## 适配内容
 

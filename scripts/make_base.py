@@ -89,7 +89,7 @@ def prerequisites(keyring):
 
 
 def bootstrap_command(config, keyring):
-    return ["debootstrap", "--arch=arm64", "--variant=minbase", "--components=main",
+    return ["debootstrap", "--arch=arm64", "--variant=minbase", "--components=" + ",".join(config.get("components", ["main"])),
             "--keyring=" + str(keyring), "--include=" + ",".join(config["packages"])]
 
 

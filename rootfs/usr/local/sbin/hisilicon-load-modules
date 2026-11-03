@@ -73,6 +73,10 @@ else
         load_module optional "$module"
     done
     load_module required hi_fb
+    load_module required hi3798mv200_gpu_regulator
+    load_module required clk_hi3798mv200_gpu
+    load_module required mali
+    load_module required xhci_hi3798mv200
 fi
 
 # devtmpfs/udev create device nodes. Do not overwrite Debian's /dev setup.

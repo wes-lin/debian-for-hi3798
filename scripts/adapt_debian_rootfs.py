@@ -45,25 +45,42 @@ def digest(path):
 def kernel_profile(name):
     """Select the SDK kernel build, module snapshot and flash artifacts.
 
-    6.12 is the active profile. The defaults point at the current SDK build
-    snapshot (final-boardtest); override them with HISTB_612_* when the SDK
-    publishes a newer one. The 4.4 profile is retained for legacy images.
+    6.12 defaults to the SDK's complete platform (GPU, media and USB Wi-Fi).
+    Overrides must provide the same complete layout and matching release.
+    The 4.4 profile is retained for legacy images.
     """
     if name == "6.12":
-        kernel_build = Path(os.environ.get("HISTB_612_KERNEL", SNAP612 / "media-probe/kernel")).resolve()
-        modules = Path(os.environ.get("HISTB_612_MODULES", SNAP612 / "final-boardtest/modules")).resolve()
-        images = Path(os.environ.get("HISTB_612_IMAGES", SNAP612 / "final-boardtest")).resolve()
+        kernel_build = Path(os.environ.get("HISTB_612_KERNEL", SNAP612 / "platform/bookworm/media-probe/kernel")).resolve()
+        modules = Path(os.environ.get("HISTB_612_MODULES", SNAP612 / "platform/bookworm/kernel-candidate/modules")).resolve()
+        images = Path(os.environ.get("HISTB_612_IMAGES", SNAP612 / "platform/bookworm/kernel-candidate")).resolve()
         for label, path in (("kernel build", kernel_build), ("module snapshot", modules),
                             ("flash artifacts", images)):
             if not path.is_dir():
                 raise SystemExit("6.12 " + label + " is missing: " + str(path)
                                  + "\nSet HISTB_612_KERNEL/HISTB_612_MODULES/HISTB_612_IMAGES")
         module_files = sorted(modules.glob("*.ko"))
+        config = (kernel_build / ".config").read_text()
+        for required in ["CONFIG_PM_DEVFREQ=y", "CONFIG_RTL8XXXU=y", "CONFIG_USB_XHCI_HI3798MV200=m"]:
+            if required not in config.splitlines():
+                raise SystemExit("Default GPU/Wi-Fi platform config missing: " + required)
+        for required in ["mali.ko", "clk-hi3798mv200-gpu.ko", "hi3798mv200-gpu-regulator.ko"]:
+            if not (images / "gpu" / required).is_file():
+                raise SystemExit("GPU module missing: " + required)
+        if not (images / "firmware/rtl8188fufw.bin").is_file():
+            raise SystemExit("RTL8188FU firmware missing; build SDK kernel612 first")
+        if digest(images / "firmware/rtl8188fufw.bin") != "e6189d6d7032b83f0ed4284629c43db66262449a866f33fd329e611239f62e1f":
+            raise SystemExit("RTL8188FU firmware checksum mismatch")
+        for name in ["xhci-hcd.ko", "xhci-plat-hcd.ko", "xhci-hi3798mv200.ko"]:
+            if not (images / "in-tree/drivers/usb/host" / name).is_file():
+                raise SystemExit("Required xHCI module missing: " + name)
+        sources = [(Path("drivers/histb612") / path.name, path) for path in module_files]
+        sources += [(Path("drivers/histb-gpu") / path.name, path) for path in sorted((images / "gpu").glob("*.ko"))]
+        sources += [(path.relative_to(images / "in-tree"), path) for path in sorted((images / "in-tree").rglob("*.ko"))]
         if not module_files:
             raise SystemExit("6.12 module snapshot has no .ko files: " + str(modules))
         return {"name": "6.12", "kernel_build": kernel_build, "kernel_images": images,
-                "module_root": "kernel/drivers/histb612", "legacy_4_4": False,
-                "modules": [(Path(path.name), path) for path in module_files]}
+                "module_root": "kernel", "legacy_4_4": False,
+                "modules": sources}
     if name == "4.4":
         return {"name": "4.4", "kernel_build": KERNEL, "kernel_images": BOARD / "image/emmc_image",
                 "module_root": "kernel", "legacy_4_4": True, "modules": None}
@@ -350,6 +367,16 @@ def main():
         run("depmod", "-b", overlay, "-F", kernel_build / "System.map", release)
         for path in (overlay / module_dir).glob("modules.*"):
             modes[path.relative_to(overlay)] = 0o644
+
+        if not profile["legacy_4_4"]:
+            for executable in ["/usr/sbin/iw", "/usr/sbin/wpa_supplicant", "/sbin/dhclient"]:
+                if not image_exists(executable):
+                    raise SystemExit("Wireless runtime missing from base: " + executable +
+                                     "; rebuild the base with the updated configs/base/bookworm.json")
+            firmware = profile["kernel_images"] / "firmware"
+            put("lib/firmware/rtlwifi/rtl8188fufw.bin", source=firmware / "rtl8188fufw.bin")
+            for name in ["LICENCE.rtlwifi_firmware.txt", "source.json"]:
+                put("usr/share/doc/hisilicon/wifi/" + name, source=firmware / name)
 
         # Static files mirror their destination paths in the image.
         # Permissions are explicit rather than inherited from the host checkout.
