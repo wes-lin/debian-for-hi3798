@@ -94,7 +94,16 @@ def quote(path):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def debian_bootargs(text):
+def debian_bootargs(text, kernel_profile="4.4"):
+    # 6.12 attaches MMZ to the reserved-memory pool in DT, not bootargs.
+    # Keep the shared board template and legacy 4.4 generation unchanged.
+    if kernel_profile == "6.12":
+        import re
+        text = "".join(
+            re.sub(r"(?<!\S)mmz=\S+[ \t]*", "", line)
+            if line.startswith("bootargs") else line
+            for line in text.splitlines(keepends=True)
+        )
     entries = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     for key in ("bootargs", "bootargs_emmc", "bootargs_usb"):
         value = entries.get(key, "")
@@ -271,7 +280,7 @@ def main():
     publish_output = output
     publish_output.parent.mkdir(parents=True, exist_ok=True)
     board_config = PROJECT / "configs/hi3798mv200"
-    bootargs = debian_bootargs((board_config / "emmc_bootargs.txt").read_text())
+    bootargs = debian_bootargs((board_config / "emmc_bootargs.txt").read_text(), profile["name"])
     source_hash = digest(original)
     exists_cache = {}
 
