@@ -1,5 +1,5 @@
 [Unit]
-Description=Grow ext4 within the Hi3798MV200 root partition
+Description=Grow the Hi3798MV200 root filesystem on eMMC, TF card or USB
 DefaultDependencies=no
 Requires=systemd-remount-fs.service
 After=systemd-remount-fs.service

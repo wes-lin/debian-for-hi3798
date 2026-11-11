@@ -272,7 +272,7 @@ def build(args, config, foreign):
         with image.open("wb") as target:
             target.truncate(args.size_mib * 1024 * 1024)
         run("mkfs.ext4", "-F", "-b", "4096", "-I", "256", "-m", "1",
-            "-O", "^64bit,^metadata_csum", "-L", "rootfs", "-d", root, image)
+            "-O", "^64bit,^metadata_csum", "-L", "SYSTEM", "-d", root, image)
         run("e2fsck", "-f", "-n", image)
         metadata = {"created_utc": datetime.now(timezone.utc).isoformat(), "profile": public_config(config),
                     "sha256": digest(image), "size_mib": args.size_mib,

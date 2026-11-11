@@ -146,10 +146,12 @@ WPA2 连接、DHCP、无线 DNS/HTTPS、两轮重连及短视频共存通过。
   HDMI 启用仍依赖配套内核的 fbcon 和 `console=tty0`。
 - 添加 framebuffer 的 video 组权限；`/dev` 由内核 devtmpfs 和 Debian udev 管理。
 - `/etc/fstab` 明确根分区 `/dev/mmcblk0p7`；启用适配后的首次启动扩容服务。
-  它检查 rootfs 为 ext4、起点为 46 MiB、分区至少 512 MiB 且覆盖剩余 eMMC，在根文件系统
-  重挂载为可写后运行 `resize2fs`，仅扩展文件系统，不运行 fdisk 或改变分区边界。
-  成功后记录当前分区大小，再次启动跳过；分区容量变化后会重新检查和扩容。
-  原 unit 备份到 `/usr/share/doc/hisilicon/resize2fs.service.original`。
+  实际逻辑只有一份 `/usr/sbin/histb-resize-root`，与 EmuELEC 共用：eMMC 上
+  `-(rootfs)` 已让 p7 覆盖设备末尾，只需运行 `resize2fs`；TF 卡/USB 整盘镜像的
+  MBR 末分区先由 `histb-mbr-grow` 扩到介质末尾并同步内核（BLKPG），再扩展 ext4。
+  成功后记录当前布局，再次启动跳过；介质容量变化后会重新检查。任何工具缺失或
+  布局无法识别都只记录日志并退出 0，不会中断启动。原 unit 备份到
+  `/usr/share/doc/hisilicon/resize2fs.service.original`。
 - 不混入旧的预编译 `fusion.ko`、`tntfs.ko`，也不安装 Docker 程序。
 - 在 `/boot/` 保存本次内核配置及 System.map，适配清单保存在
   `/usr/share/doc/hisilicon/adaptation.json`。
@@ -165,8 +167,9 @@ WPA2 连接、DHCP、无线 DNS/HTTPS、两轮重连及短视频共存通过。
 ```
 
 rootfs 从 46 MiB 延伸到 eMMC 末尾，不再单独保留 others 分区。
-启动后扩容服务将 512 MiB 文件系统扩到该分区大小，无需 fdisk 或修改 MBR/GPT。
-8 GB 设备的实际容量由硬件报告，扣除前 46 MiB 后由根文件系统使用。
+启动后扩容服务将 512 MiB 文件系统扩到该分区大小，eMMC 路径无需 fdisk 或修改 MBR/GPT。
+同一份 rootfs 也可写入 TF 卡/USB 整盘镜像：那里 p2 的 MBR 边界会先扩到介质末尾，
+再扩展 ext4。8 GB 设备的实际容量由硬件报告，扣除前 46 MiB 后由根文件系统使用。
 
 此布局会将原 others 区域用于 rootfs，启用前备份其中需要保留的数据。
 必须刷入本目录新生成的 `bootargs.bin`；旧的 `512M(rootfs),-(others)` 参数
@@ -332,3 +335,5 @@ iw dev wlan0 scan
 再沿用原有架构和 vermagic 校验。内核构建目录中较早生成的同名模块可能不包含 ALSA。
 6.12 配置直接使用 SDK 模块快照中的 `hi_aiao.ko`，该快照在构建时已启用 ALSA 输出。
 启动后 `cat /proc/asound/cards` 应显示 `HISI-AIAO`，仅出现 USB 遥控器录音声卡不足以播放声音。
+
+TF/USB 启动镜像统一使用 p1 FAT32 卷标 `HISTBBOOT`、p2 ext4 卷标 `SYSTEM`。基础及适配后的 ext4 根文件系统也使用 `SYSTEM`；从旧基础镜像适配时会重新设置卷标。

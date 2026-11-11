@@ -1,0 +1,202 @@
+#!/bin/sh
+# histb-resize-root - grow the Hi3798MV200 root filesystem on any medium.
+#
+# One shared implementation for Debian (systemd) and EmuELEC (BusyBox init);
+# each system keeps only a thin wrapper that calls this script.
+#
+# Behaviour by medium:
+#   eMMC   bootargs end with "-(rootfs)", so p7 already spans the device and
+#          this script only grows the filesystem (resize2fs).
+#   TF/USB the raw image carries a fixed DOS partition; the partition is grown
+#          to the medium end first (histb-mbr-grow updates the MBR and issues
+#          BLKPG), then the filesystem is grown.
+#
+# The script is deliberately conservative: any missing tool or unrecognised
+# layout turns into a log line and exit 0, never into a half-applied change or
+# a boot failure.
+#
+# Options (all optional, mainly for tests):
+#   --state FILE      idempotency stamp (default /var/lib/histb/rootfs-resized)
+#   --helper PATH     partition grow helper (default histb-mbr-grow from PATH)
+#   --root DEV        override the detected root device
+#   --fstype TYPE     override the detected root filesystem type
+#   --no-remount      never try to remount / read-write
+set -u
+
+PATH=/sbin:/usr/sbin:/bin:/usr/bin
+export PATH
+
+STATE=/var/lib/histb/rootfs-resized
+HELPER=histb-mbr-grow
+ROOT_OVERRIDE=
+FSTYPE_OVERRIDE=
+ALLOW_REMOUNT=1
+
+log() {
+    echo "histb-resize-root: $*"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --state) STATE=${2:-}; shift 2 ;;
+        --helper) HELPER=${2:-}; shift 2 ;;
+        --root) ROOT_OVERRIDE=${2:-}; shift 2 ;;
+        --fstype) FSTYPE_OVERRIDE=${2:-}; shift 2 ;;
+        --no-remount) ALLOW_REMOUNT=0; shift ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        *) log "unknown argument: $1"; exit 2 ;;
+    esac
+done
+
+# --- locate the mounted root device -----------------------------------------
+root_from_cmdline() {
+    [ -r /proc/cmdline ] || return 0
+    for arg in $(cat /proc/cmdline); do
+        case "$arg" in root=*) printf '%s\n' "${arg#root=}"; return 0 ;; esac
+    done
+}
+
+root_from_mounts() {
+    if command -v findmnt >/dev/null 2>&1; then
+        findmnt -n -o SOURCE / 2>/dev/null && return 0
+    fi
+    [ -r /proc/mounts ] || return 0
+    awk '$2 == "/" { print $1; exit }' /proc/mounts 2>/dev/null
+}
+
+is_partition() {
+    case "$1" in /dev/*) ;; *) return 1 ;; esac
+    [ -e "/sys/class/block/${1#/dev/}/partition" ]
+}
+
+root_src=$ROOT_OVERRIDE
+if [ -z "$root_src" ]; then
+    root_src=$(root_from_mounts || true)
+fi
+if [ -z "$root_src" ]; then
+    root_src=$(root_from_cmdline || true)
+fi
+root_src=$(readlink -f "$root_src" 2>/dev/null || printf '%s' "$root_src")
+
+# Embedded userspaces often report the root source as /dev/root (or a
+# filesystem label) in /proc/mounts.  When that name does not resolve to a
+# real partition, fall back to root= from the kernel command line.
+if ! is_partition "$root_src" && [ -z "$ROOT_OVERRIDE" ]; then
+    alt=$(root_from_cmdline || true)
+    alt=$(readlink -f "$alt" 2>/dev/null || printf '%s' "$alt")
+    if is_partition "$alt"; then
+        root_src=$alt
+    fi
+fi
+if ! is_partition "$root_src"; then
+    log "cannot map root source '$root_src' to a partition; nothing to grow"
+    exit 0
+fi
+devname=${root_src#/dev/}
+
+# --- filesystem type ---------------------------------------------------------
+fstype=$FSTYPE_OVERRIDE
+if [ -z "$fstype" ] && command -v findmnt >/dev/null 2>&1; then
+    fstype=$(findmnt -n -o FSTYPE / 2>/dev/null || true)
+fi
+if [ -z "$fstype" ] && [ -r /proc/mounts ]; then
+    fstype=$(awk '$2 == "/" { print $3; exit }' /proc/mounts 2>/dev/null || true)
+fi
+case "$fstype" in
+    ext2|ext3|ext4) ;;
+    *) log "root filesystem is '$fstype', not ext2/3/4; skipping"; exit 0 ;;
+esac
+
+# --- geometry from sysfs -----------------------------------------------------
+partnum=$(cat "/sys/class/block/$devname/partition" 2>/dev/null || true)
+pstart=$(cat "/sys/class/block/$devname/start" 2>/dev/null || true)
+psize=$(cat "/sys/class/block/$devname/size" 2>/dev/null || true)
+resolved=$(readlink -f "/sys/class/block/$devname" 2>/dev/null || true)
+if [ -z "$partnum" ] || [ -z "$pstart" ] || [ -z "$psize" ] || [ -z "$resolved" ]; then
+    log "cannot read partition geometry for $devname"
+    exit 0
+fi
+disk=$(basename "$(dirname "$resolved")")
+dsize=$(cat "/sys/class/block/$disk/size" 2>/dev/null || true)
+if [ -z "$dsize" ] || [ "$dsize" -le 0 ] 2>/dev/null; then
+    log "cannot read disk geometry for $disk"
+    exit 0
+fi
+
+end=$((pstart + psize))
+log "root=$root_src disk=$disk part=$partnum start=$pstart size=$psize disk_sectors=$dsize"
+
+# --- grow the partition when the medium is larger than the image -------------
+if [ "$end" -ge $((dsize - 1)) ]; then
+    log "partition already spans the medium"
+else
+    if [ "$disk" = "mmcblk0" ]; then
+        # eMMC partitions are defined by blkdevparts, not a DOS table.  If p7
+        # did not span here, leave it alone rather than risk fastboot.bin.
+        log "eMMC partition does not span the device; refusing to edit its MBR"
+        exit 0
+    fi
+    if ! command -v "$HELPER" >/dev/null 2>&1; then
+        log "partition grow helper '$HELPER' is missing; only the filesystem can grow"
+    else
+        log "growing $devname from sector $end to $dsize"
+        if ! "$HELPER" "/dev/$disk" "$partnum" "$pstart"; then
+            log "partition grow failed; leaving the filesystem unchanged"
+            exit 0
+        fi
+        i=0
+        while [ "$i" -lt 10 ]; do
+            now=$(cat "/sys/class/block/$devname/size" 2>/dev/null || echo "$psize")
+            [ "$now" -gt "$psize" ] 2>/dev/null && break
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+fi
+
+# --- idempotency -------------------------------------------------------------
+psize=$(cat "/sys/class/block/$devname/size" 2>/dev/null || echo "$psize")
+layout="$pstart:$psize"
+if [ -n "$STATE" ] && [ -f "$STATE" ] && [ "$(cat "$STATE" 2>/dev/null)" = "$layout" ]; then
+    log "already resized for layout $layout"
+    exit 0
+fi
+
+# --- make sure the root filesystem is writable ------------------------------
+opts=$(awk '$2 == "/" { print $4; exit }' /proc/mounts 2>/dev/null || true)
+case ",$opts," in
+    *,rw,*) ;;
+    *)
+        if [ "$ALLOW_REMOUNT" = 1 ]; then
+            log "remounting / read-write for an online resize"
+            mount -o remount,rw / 2>/dev/null || {
+                log "cannot remount / read-write; skipping filesystem growth"
+                exit 0
+            }
+        else
+            log "root is mounted read-only; skipping filesystem growth"
+            exit 0
+        fi
+        ;;
+esac
+
+# --- grow the filesystem -----------------------------------------------------
+if ! command -v resize2fs >/dev/null 2>&1; then
+    log "resize2fs is not available; cannot grow the filesystem"
+    exit 0
+fi
+log "resize2fs $root_src"
+if ! resize2fs "$root_src"; then
+    log "resize2fs failed; filesystem left as it was"
+    exit 0
+fi
+
+if [ -n "$STATE" ]; then
+    mkdir -p "$(dirname "$STATE")" 2>/dev/null || true
+    if printf '%s\n' "$layout" > "$STATE.tmp" 2>/dev/null; then
+        mv -f "$STATE.tmp" "$STATE" 2>/dev/null || true
+    fi
+fi
+
+log "filesystem now uses layout $layout"
+exit 0

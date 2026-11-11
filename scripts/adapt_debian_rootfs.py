@@ -390,6 +390,10 @@ def main():
         # Static files mirror their destination paths in the image.
         # Permissions are explicit rather than inherited from the host checkout.
         rootfs = TEMPLATES / "rootfs"
+        for required in ("usr/sbin/histb-resize-root", "usr/sbin/histb-mbr-grow",
+                         "usr/sbin/local-resize2fs.sh"):
+            if not (rootfs / required).is_file():
+                raise SystemExit("resize helper missing from template rootfs: " + required)
         executable_dirs = {Path("usr/local/sbin"), Path("usr/sbin"), Path("etc/update-motd.d")}
         for source in sorted(rootfs.rglob("*")):
             if source.is_symlink():
@@ -431,7 +435,7 @@ def main():
                     "rootfs_size_mib": args.size_mib, "rootfs_start_mib": 46,
                     "rootfs_partition_size": "remaining eMMC after 46 MiB; no others partition",
                     "root_device": "/dev/mmcblk0p7", "modules": modules,
-                    "resize_service": "enabled; validates mmcblk0p7 at 46 MiB and grows ext4 within its boundary",
+                    "resize_service": "enabled; histb-resize-root grows the partition and ext4 on eMMC, TF card or USB",
                     "removable_media": {"root": "/mnt/media", "identity": "filesystem UUID",
                                         "startup_scan": "enabled", "hotplug": "udev + systemd device-bound service",
                                         "optional_helpers": {name: image_exists("/sbin/" + name)
@@ -452,7 +456,7 @@ def main():
         with raw.open("r+b") as image:
             image.truncate(args.size_mib * 1024 * 1024)
         run("resize2fs", raw, str(args.size_mib) + "M")
-        run("tune2fs", "-m", "1", raw)
+        run("tune2fs", "-m", "1", "-L", "SYSTEM", raw)
 
         commands = []
         for path, directory in cleanup:
