@@ -26,6 +26,7 @@ WORK_ROOT = Path(os.environ.get("HISTB_WORK_ROOT", PROJECT.parent)).resolve()
 BOARD = SDK / "out/hi3798mv200/hi3798mv2dmo"
 KERNEL = BOARD / "obj64/source/kernel/linux-4.4.y"
 SNAP612 = Path(os.environ.get("HISTB_612_OUT", SDK / "out/hi3798mv200_6.12")).resolve()
+PLATFORM = Path(os.environ.get("HISTB_PLATFORM_WORK", SNAP612 / "platform")).resolve()
 TEMPLATES = PROJECT
 DEFAULT_KERNEL_PROFILE = "6.12"
 
@@ -42,6 +43,57 @@ def digest(path):
     return result.hexdigest()
 
 
+def filesystem_used_bytes(image):
+    """Bytes actually in use inside a raw ext4 image (no mount required)."""
+    with image.open("rb") as source:
+        source.seek(1024)
+        superblock = source.read(1024)
+    if len(superblock) < 1024 or struct.unpack_from("<H", superblock, 56)[0] != 0xEF53:
+        raise SystemExit("Base image is not a raw ext4 filesystem: " + str(image))
+    block = 1024 << struct.unpack_from("<I", superblock, 24)[0]
+    blocks = struct.unpack_from("<I", superblock, 4)[0]
+    free = struct.unpack_from("<I", superblock, 12)[0]
+    if block <= 0 or blocks <= 0 or free > blocks:
+        raise SystemExit("Unreadable ext4 geometry in base image: " + str(image))
+    return (blocks - free) * block
+
+
+def overlay_bytes(overlay):
+    """Total size of the files this adaptation will add to the image.
+
+    Regular files only: a merged-/usr base makes ``overlay/lib`` a symlink to
+    ``overlay/usr/lib``, and following it would count every library twice.
+    """
+    total = 0
+    for path in overlay.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        total += path.stat().st_size
+    return total
+
+
+def estimate_size_mib(image, overlay, minimum=512):
+    """Derive the root filesystem size from real content instead of a constant.
+
+    The base image's used blocks plus every overlay file are the payload; ext4
+    metadata (inode tables, journal, backup superblocks) and first-boot headroom
+    are covered by a 12% + 48 MiB allowance, rounded up to 16 MiB so the size
+    tracks content instead of jumping a whole 64 MiB step.  ``minimum`` keeps
+    small Debian images from regressing.
+
+    The allowance also absorbs the documentation/locale data that ``--slim``
+    deletes after this point, so the published filesystem stays honest even
+    though the estimate is taken before the deletion.  First boot grows the
+    filesystem to the whole partition (``histb-resize-root``), so this only has
+    to cover the window between flashing and that resize.
+    """
+    needed = filesystem_used_bytes(image) + overlay_bytes(overlay)
+    step = 16 * 1024 * 1024
+    reserve = 48 * 1024 * 1024
+    padded = needed + needed * 12 // 100 + reserve
+    return max(minimum, (padded + step - 1) // step * 16)
+
+
 def kernel_profile(name):
     """Select the SDK kernel build, module snapshot and flash artifacts.
 
@@ -50,17 +102,17 @@ def kernel_profile(name):
     The 4.4 profile is retained for legacy images.
     """
     if name == "6.12":
-        kernel_build = Path(os.environ.get("HISTB_612_KERNEL", SNAP612 / "platform/bookworm/media-probe/kernel")).resolve()
-        modules = Path(os.environ.get("HISTB_612_MODULES", SNAP612 / "platform/bookworm/kernel-candidate/modules")).resolve()
-        images = Path(os.environ.get("HISTB_612_IMAGES", SNAP612 / "platform/bookworm/kernel-candidate")).resolve()
+        kernel_build = Path(os.environ.get("HISTB_612_KERNEL", PLATFORM / "bookworm/media-probe/kernel")).resolve()
+        modules = Path(os.environ.get("HISTB_612_MODULES", PLATFORM / "bookworm/kernel-candidate/modules")).resolve()
+        images = Path(os.environ.get("HISTB_612_IMAGES", PLATFORM / "bookworm/kernel-candidate")).resolve()
         for label, path in (("kernel build", kernel_build), ("module snapshot", modules),
                             ("flash artifacts", images)):
             if not path.is_dir():
                 raise SystemExit("6.12 " + label + " is missing: " + str(path)
                                  + "\nSet HISTB_612_KERNEL/HISTB_612_MODULES/HISTB_612_IMAGES")
         module_files = sorted(modules.glob("*.ko"))
-        config = (kernel_build / ".config").read_text()
-        for required in ["CONFIG_PM_DEVFREQ=y", "CONFIG_RTL8XXXU=y", "CONFIG_USB_XHCI_HI3798MV200=m"]:
+        config = (images / "kernel.config").read_text()
+        for required in ["CONFIG_PM_DEVFREQ=y", "CONFIG_RTL8XXXU=m", "CONFIG_USB_XHCI_HI3798MV200=y"]:
             if required not in config.splitlines():
                 raise SystemExit("Default GPU/Wi-Fi platform config missing: " + required)
         for required in ["mali.ko", "clk-hi3798mv200-gpu.ko", "hi3798mv200-gpu-regulator.ko"]:
@@ -70,9 +122,7 @@ def kernel_profile(name):
             raise SystemExit("RTL8188FU firmware missing; build SDK kernel612 first")
         if digest(images / "firmware/rtl8188fufw.bin") != "e6189d6d7032b83f0ed4284629c43db66262449a866f33fd329e611239f62e1f":
             raise SystemExit("RTL8188FU firmware checksum mismatch")
-        for name in ["xhci-hcd.ko", "xhci-plat-hcd.ko", "xhci-hi3798mv200.ko"]:
-            if not (images / "in-tree/drivers/usb/host" / name).is_file():
-                raise SystemExit("Required xHCI module missing: " + name)
+        run("python3", SDK / "scripts/kernel612/build/common-profile.py", "check", "--candidate", images)
         sources = [(Path("drivers/histb612") / path.name, path) for path in module_files]
         sources += [(Path("drivers/histb-gpu") / path.name, path) for path in sorted((images / "gpu").glob("*.ko"))]
         sources += [(path.relative_to(images / "in-tree"), path) for path in sorted((images / "in-tree").rglob("*.ko"))]
@@ -105,9 +155,9 @@ def debian_bootargs(text, kernel_profile="4.4"):
             for line in text.splitlines(keepends=True)
         )
     entries = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-    for key in ("bootargs", "bootargs_emmc", "bootargs_usb"):
+    for key in ("bootargs", "bootargs_emmc", "bootargs_usb", "bootargs_tf"):
         value = entries.get(key, "")
-        root = "root=/dev/sda2" if key == "bootargs_usb" else "root=/dev/mmcblk0p7"
+        root = {"bootargs_usb": "root=/dev/sda2", "bootargs_tf": "root=/dev/mmcblk1p2"}.get(key, "root=/dev/mmcblk0p7")
         layout = "blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),-(rootfs)"
         if root not in value.split() or layout not in value.split():
             raise ValueError("Unexpected Debian root partition layout: " + key)
@@ -218,10 +268,14 @@ def main():
     parser.add_argument("--kernel-profile", choices=("6.12", "4.4"),
                         default=os.environ.get("HISTB_KERNEL_PROFILE", DEFAULT_KERNEL_PROFILE))
     parser.add_argument("--tree", type=Path, default=WORK_ROOT / "build/debian/rootfs-from-base")
-    parser.add_argument("--size-mib", type=int, default=512,
-                        help="Filesystem image size; runtime root partition uses remaining eMMC")
-    parser.add_argument("--output", type=Path, default=WORK_ROOT / "artifacts/debian")
+    parser.add_argument("--size-mib", default="auto",
+                        help="Filesystem image size in MiB, or 'auto' (default) to derive it "
+                             "from the base image usage plus the injected overlay; the runtime "
+                             "root partition uses the remaining eMMC")
+    parser.add_argument("--output", type=Path, default=WORK_ROOT / "artifacts/images/debian")
     parser.add_argument("--raw-output", type=Path, default=WORK_ROOT / "build/debian/rootfs-adapted.img")
+    parser.add_argument("--system", choices=("debian", "hisielec"), default="debian")
+    parser.add_argument("--overlay", type=Path, help="system-owned files and symlinks to add before common packaging")
     parser.add_argument("--slim", action="store_true", help="Trim APT caches, unused translations and documentation")
     parser.add_argument("--with-rtl8188fu", action="store_true",
                         help="4.4: build the external RTL8188FTV driver; 6.12: require the in-tree rtl8xxxu driver")
@@ -251,11 +305,26 @@ def main():
     for utility in utilities:
         if not shutil.which(utility):
             raise SystemExit("Required host tool is missing: " + utility)
-    if not (tree / "lib/systemd/systemd").is_file():
-        tree.mkdir(parents=True, exist_ok=True)
-        run("debugfs", "-R", "rdump / " + quote(tree), original)
-        if not (tree / "lib/systemd/systemd").is_file():
-            raise SystemExit("Could not extract the original Debian system")
+    source_hash = digest(original)
+    tree_receipt = tree / ".histb-source-sha256"
+    if (not (tree / "lib/systemd/systemd").is_file()
+            or not tree_receipt.is_file() or tree_receipt.read_text().strip() != source_hash):
+        # Never reuse an extraction of another base (for example before Kodi's
+        # Debian packages were installed). Keep the old review tree until the
+        # replacement has actually been extracted and checked.
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="rootfs-extract-", dir=tree.parent) as temporary:
+            extracted = Path(temporary) / "rootfs"
+            extracted.mkdir()
+            run("debugfs", "-R", "rdump / " + quote(extracted), original)
+            if not (extracted / "lib/systemd/systemd").is_file():
+                raise SystemExit("Could not extract the original Debian system")
+            if tree.exists():
+                if tree.is_symlink() or tree == Path('/') or tree in (PROJECT, SDK, WORK_ROOT):
+                    raise SystemExit("Unsafe rootfs review directory: " + str(tree))
+                shutil.rmtree(tree)
+            extracted.rename(tree)
+            tree_receipt.write_text(source_hash + "\n")
     # Debian 12 installs a merged-/usr layout: /lib, /bin and /sbin are
     # symlinks. debugfs and depmod must operate on the real directories.
     usr_merge = (tree / "lib").is_symlink() and (tree / "lib").resolve() == (tree / "usr/lib").resolve()
@@ -268,20 +337,33 @@ def main():
 
     profile = kernel_profile(args.kernel_profile)
     kernel_build = profile["kernel_build"]
-    release = (kernel_build / "include/config/kernel.release").read_text().strip()
+    # The common package is an immutable, checksummed snapshot. The live build
+    # tree may have been reconfigured since it was published.
+    kernel_metadata = kernel_build if profile["legacy_4_4"] else profile["kernel_images"]
+    release_file = kernel_metadata / ("include/config/kernel.release" if profile["legacy_4_4"] else "kernel-release.txt")
+    kernel_config = kernel_metadata / (".config" if profile["legacy_4_4"] else "kernel.config")
+    release = release_file.read_text().strip()
     if not release:
-        raise SystemExit("Kernel release is empty: " + str(kernel_build / "include/config/kernel.release"))
+        raise SystemExit("Kernel release is empty: " + str(release_file))
     if profile["legacy_4_4"] and release != "4.4.35_hi3798mv2x":
         raise SystemExit("Unexpected 4.4 kernel release: " + release)
     if not profile["legacy_4_4"] and not release.startswith("6.12."):
         raise SystemExit("Unexpected 6.12 kernel release: " + release)
-    if args.size_mib < 500:
-        raise SystemExit("Use at least 500 MiB for this Debian image; shrinking is not automatic")
+    requested_size = str(args.size_mib).strip()
+    if requested_size.lower() != "auto":
+        try:
+            requested_size = int(requested_size)
+        except ValueError:
+            raise SystemExit("--size-mib expects an integer MiB value or 'auto'")
+        if requested_size < 500:
+            raise SystemExit("Use at least 500 MiB for this Debian image; shrinking is not automatic")
+    else:
+        requested_size = "auto"
     publish_output = output
     publish_output.parent.mkdir(parents=True, exist_ok=True)
     board_config = PROJECT / "configs/hi3798mv200"
-    bootargs = debian_bootargs((board_config / "emmc_bootargs.txt").read_text(), profile["name"])
-    source_hash = digest(original)
+    bootargs_source = board_config / "emmc_bootargs.txt" if profile["legacy_4_4"] else profile["kernel_images"] / "emmc_bootargs.txt"
+    bootargs = debian_bootargs(bootargs_source.read_text(), profile["name"])
     exists_cache = {}
 
     def image_exists(path):
@@ -346,11 +428,11 @@ def main():
                 module_sources.append((Path("drivers/net/wireless/rtl8188fu/rtl8188fu.ko"), driver / "rtl8188fu.ko"))
             else:
                 # Linux 6.12 ships rtl8xxxu in-tree; it covers RTL8188FU USB devices
-                # and is built into the kernel image, so no external module is added.
-                if "CONFIG_RTL8XXXU=y" not in (kernel_build / ".config").read_text().splitlines():
-                    raise SystemExit("--with-rtl8188fu with the 6.12 profile requires CONFIG_RTL8XXXU=y"
+                # and is loaded as a module after the root filesystem is mounted.
+                if "CONFIG_RTL8XXXU=m" not in kernel_config.read_text().splitlines():
+                    raise SystemExit("--with-rtl8188fu with the 6.12 profile requires CONFIG_RTL8XXXU=m"
                                      " in the selected kernel build")
-                print("6.12 profile: RTL8188FU uses the in-tree rtl8xxxu driver (CONFIG_RTL8XXXU=y)")
+                print("6.12 profile: RTL8188FU uses the in-tree rtl8xxxu driver (CONFIG_RTL8XXXU=m)")
         for relative, module in module_sources:
             with module.open("rb") as binary:
                 header = binary.read(20)
@@ -365,7 +447,7 @@ def main():
             put(destination, source=module)
             modules.append({"path": profile["module_root"] + "/" + str(relative), "sha256": digest(module)})
         for name in ("modules.order", "modules.builtin"):
-            source = kernel_build / name
+            source = kernel_metadata / name
             if source.is_file():
                 put(module_dir + "/" + name, source=source)
         if args.with_rtl8188fu and profile["legacy_4_4"]:
@@ -373,7 +455,7 @@ def main():
             order.write_text(order.read_text().rstrip() + "\nkernel/drivers/net/wireless/rtl8188fu/rtl8188fu.ko\n")
         if usr_merge and not (overlay / "lib").exists():
             (overlay / "lib").symlink_to("usr/lib")
-        run("depmod", "-b", overlay, "-F", kernel_build / "System.map", release)
+        run("depmod", "-b", overlay, "-F", kernel_metadata / "System.map", release)
         for path in (overlay / module_dir).glob("modules.*"):
             modes[path.relative_to(overlay)] = 0o644
 
@@ -409,8 +491,8 @@ def main():
         for candidates in runtime_tools:
             if not any(image_exists(path) for path in candidates):
                 raise SystemExit("Removable media runtime dependency missing from image: " + candidates[0])
-        put("boot/config-" + release, source=kernel_build / ".config")
-        put("boot/System.map-" + release, source=kernel_build / "System.map")
+        put("boot/config-" + release, source=kernel_config)
+        put("boot/System.map-" + release, source=kernel_metadata / "System.map")
         fstab = image_text("/etc/fstab")
         if any(line.split() and not line.lstrip().startswith("#") and len(line.split()) > 1
                and line.split()[1] == "/" for line in fstab.splitlines()):
@@ -425,6 +507,13 @@ def main():
             "etc/systemd/system/local-fs-pre.target.wants/resize2fs.service": "../resize2fs.service",
             "etc/systemd/system/multi-user.target.wants/removable-media-scan.service": "../removable-media-scan.service",
         }
+        if args.overlay:
+            for source in sorted(args.overlay.resolve().rglob("*")):
+                relative = source.relative_to(args.overlay.resolve())
+                if source.is_symlink():
+                    links[str(image_path(relative))] = os.readlink(source)
+                elif source.is_file():
+                    put(str(relative), source=source, mode=stat.S_IMODE(source.stat().st_mode))
         removals = [folder.relative_to(tree) / "resize2fs.service"
                     for folder in (tree / "etc/systemd/system").iterdir()
                     if folder.is_dir() and folder.name.endswith((".wants", ".requires"))
@@ -432,7 +521,7 @@ def main():
         manifest = {"source_image": str(original), "source_image_sha256": source_hash, "kernel_release": release,
                     "kernel_profile": profile["name"], "kernel_build": str(kernel_build),
                     "kernel_images": str(profile["kernel_images"]),
-                    "rootfs_size_mib": args.size_mib, "rootfs_start_mib": 46,
+                    "rootfs_start_mib": 46,
                     "rootfs_partition_size": "remaining eMMC after 46 MiB; no others partition",
                     "root_device": "/dev/mmcblk0p7", "modules": modules,
                     "resize_service": "enabled; histb-resize-root grows the partition and ext4 on eMMC, TF card or USB",
@@ -448,14 +537,25 @@ def main():
             manifest["cleanup"] = {"entries": len(cleanup), "languages_retained": ["English", "Chinese", "C/POSIX"],
                                    "documentation_retained": ["copyright/license notices", "HiSilicon adaptation records"],
                                    "packages_removed": [], "services_disabled": []}
+
+        # The overlay is complete at this point, so an 'auto' request can be
+        # resolved from the base image's used blocks plus everything injected.
+        if requested_size == "auto":
+            size_mib = estimate_size_mib(original, overlay)
+            print("Auto root filesystem size: %d MiB (base usage %d MiB + overlay %d MiB)"
+                  % (size_mib, filesystem_used_bytes(original) // (1024 * 1024),
+                     overlay_bytes(overlay) // (1024 * 1024)))
+        else:
+            size_mib = requested_size
+        manifest["rootfs_size_mib"] = size_mib
         put("usr/share/doc/hisilicon/adaptation.json", contents=json.dumps(manifest, indent=2) + "\n")
 
         raw = workspace / "rootfs-debian.img"
         shutil.copyfile(original, raw)
         run("e2fsck", "-f", "-p", raw)
         with raw.open("r+b") as image:
-            image.truncate(args.size_mib * 1024 * 1024)
-        run("resize2fs", raw, str(args.size_mib) + "M")
+            image.truncate(size_mib * 1024 * 1024)
+        run("resize2fs", raw, str(size_mib) + "M")
         run("tune2fs", "-m", "1", "-L", "SYSTEM", raw)
 
         commands = []
@@ -518,47 +618,60 @@ def main():
                 destination.unlink()
             destination.symlink_to(target)
 
-        name = "rootfs_debian_%dM.ext4" % args.size_mib
+        name = "rootfs_debian_%dM.ext4" % size_mib
         with raw.open("rb") as image:
             image.seek(1024)
             superblock = image.read(1024)
         block = 1024 << struct.unpack_from("<I", superblock, 24)[0]
         blocks = struct.unpack_from("<I", superblock, 4)[0]
-        if block * blocks != args.size_mib * 1024 * 1024:
+        if block * blocks != size_mib * 1024 * 1024:
             raise SystemExit("Filesystem size does not match the requested image size")
-        pack(raw, output / name, block, blocks)
+        if profile["legacy_4_4"]:
+            pack(raw, output / name, block, blocks)
         raw_output.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(raw, raw_output)
 
-        sdk_images = BOARD / "image/emmc_image"
-        for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img"):
-            shutil.copyfile(sdk_images / image, output / image)
-        shutil.copyfile(profile["kernel_images"] / "hi_kernel.bin", output / "hi_kernel.bin")
-        (output / "emmc_bootargs.txt").write_text(bootargs)
-        run("mkbootargs", "-s", "64", "-r", output / "emmc_bootargs.txt", "-o", output / "bootargs.bin")
-        xml = (board_config / "emmc_partitions.xml").read_bytes()
-        xml = xml.replace(b'Length="512M"', ('Length="%dM"' % args.size_mib).encode())
-        xml = xml.replace(b"rootfs_debian_512M.ext4", name.encode())
-        (output / "emmc_partitions.xml").write_bytes(xml)
+        if not profile["legacy_4_4"]:
+            run("python3", SDK / "scripts/images/package.py", "--system", args.system,
+                "--rootfs", raw_output, "--platform", profile["kernel_images"], "--output", output / "images")
+            packaged = output / "images"
+            for item in list(packaged.iterdir()):
+                item.rename(output / item.name)
+            packaged.rmdir()
+            name = "partitions/rootfs.ext4"
+        else:
+            sdk_images = BOARD / "image/emmc_image"
+            for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img"):
+                shutil.copyfile(sdk_images / image, output / image)
+            shutil.copyfile(profile["kernel_images"] / "hi_kernel.bin", output / "hi_kernel.bin")
+            (output / "emmc_bootargs.txt").write_text(bootargs)
+            run("mkbootargs", "-s", "64", "-r", output / "emmc_bootargs.txt", "-o", output / "bootargs.bin")
+            xml = (board_config / "emmc_partitions.xml").read_bytes()
+            xml = xml.replace(b'Length="512M"', ('Length="%dM"' % size_mib).encode())
+            xml = xml.replace(b"rootfs_debian_512M.ext4", name.encode())
+            (output / "emmc_partitions.xml").write_bytes(xml)
         shutil.copyfile(TEMPLATES / "README.md", output / "README.md")
-        manifest["artifacts"] = {name: digest(output / name), "hi_kernel.bin": digest(output / "hi_kernel.bin"),
-                                 "bootargs.bin": digest(output / "bootargs.bin")}
+        partition_dir = output if profile["legacy_4_4"] else output / "partitions"
+        manifest["artifacts"] = {
+            str(path.relative_to(output)): digest(path)
+            for path in sorted(output.rglob('*')) if path.is_file()
+        }
         manifest["sparse_zero_blocks"] = "FILL zero; no DONT_CARE chunks"
         (output / "adaptation.json").write_text(json.dumps(manifest, indent=2) + "\n")
         (output / "verification.txt").write_text(
             "Filesystem: e2fsck -fn passed before sparse encoding\n"
             "Sparse zero blocks: explicit FILL, no DONT_CARE\n"
             "Modules: matching AArch64 ELF and kernel vermagic\n"
-            "Rootfs image: %d MiB at 46 MiB, /dev/mmcblk0p7\n" % args.size_mib
+            "Rootfs image: %d MiB at 46 MiB, /dev/mmcblk0p7\n" % size_mib
             + "Runtime root partition: remaining eMMC; filesystem grows on first boot\n"
-            + "resize2fs.service: enabled; filesystem-only growth\n"
+            + "Resize service: enabled; partition and ext4 growth on external media\n"
             + "Source image SHA256: " + source_hash + "\n"
             + "Hardware boot: requires on-device validation\n"
         )
         if digest(original) != source_hash:
             raise SystemExit("Original image changed unexpectedly")
-        sums = "".join(digest(path) + "  " + path.name + "\n"
-                       for path in sorted(output.iterdir()) if path.is_file())
+        sums = "".join(digest(path) + "  " + str(path.relative_to(output)) + "\n"
+                       for path in sorted(output.rglob("*")) if path.is_file() and path != output / "SHA256SUMS")
         (output / "SHA256SUMS").write_text(sums)
         previous = workspace / "previous-package"
         if publish_output.exists():

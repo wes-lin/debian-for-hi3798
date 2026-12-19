@@ -1,9 +1,13 @@
 """Check base-image configuration without requiring root or network access."""
 import importlib.util
+import argparse
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import shutil
+import subprocess
 
 PROJECT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("make_base", PROJECT / "scripts/make_base.py")
@@ -12,6 +16,37 @@ spec.loader.exec_module(base)
 
 
 class BaseConfigurationTests(unittest.TestCase):
+    def test_extending_base_mounts_parent_readonly_and_installs_extra_packages(self):
+        """Exercise the extension path without root, mounts, APT or target execution."""
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            parent = work / 'parent.img'
+            parent.write_bytes(b'unchanged parent')
+            config_path = PROJECT / 'configs/base/bookworm.json'
+            config = base.load_config(config_path)
+            args = argparse.Namespace(base=parent, output=work / 'extended.img', work_root=work,
+                                      config=config_path, root_password_file=None, size_mib=1,
+                                      keyring=work / 'keyring')
+            commands = []
+            def fake_run(*command, **kwargs):
+                commands.append(tuple(map(str, command)))
+                if command[0] == 'mount' and 'loop,ro,noload' in command:
+                    source = Path(command[-1])
+                    for name in ('var/lib/apt/lists', 'var/log', 'etc/ssh'):
+                        (source / name).mkdir(parents=True, exist_ok=True)
+                if command[0] == 'cp':
+                    shutil.copytree(command[-2], command[-1], dirs_exist_ok=True)
+                return subprocess.CompletedProcess(command, 0, stdout='systemd\t252\n')
+            with patch.object(base.os, 'geteuid', return_value=0), patch.object(base, 'run', side_effect=fake_run):
+                base.build(args, config, foreign=False)
+            self.assertFalse(any('debootstrap' in ' '.join(command) for command in commands))
+            self.assertTrue(any(command[:3] == ('mount', '-o', 'loop,ro,noload') for command in commands))
+            install = next(command for command in commands if 'install' in command)
+            self.assertIn('openssh-server', install)
+            self.assertEqual(parent.read_bytes(), b'unchanged parent')
+            metadata = json.loads(args.output.with_suffix('.json').read_text())
+            self.assertEqual(metadata['parent_sha256'], base.digest(parent))
+
     def test_profile_targets_bookworm_arm64(self):
         config = base.load_config(PROJECT / "configs/base/bookworm.json")
         self.assertEqual(config["suite"], "bookworm")

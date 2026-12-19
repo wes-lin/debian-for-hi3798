@@ -25,15 +25,9 @@ sudo update-binfmts --enable qemu-aarch64
 配置文件为 `configs/base/bookworm.json`：主机名、软件源、时区、locale 和安装包
 列表均由此文件管理。`--plan` 可只查看制作计划。
 
-Ubuntu 自带的 `debian-archive-keyring` 可能早于 bookworm，debootstrap 会报
-`Release signed by unknown key (key id F8D2585B8783D481)`。此时下载 bookworm 版本
-的 keyring 并用 `--keyring` 指定：
-
-```sh
-curl -sSLO https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2023.3+deb12u2_all.deb
-dpkg-deb -x debian-archive-keyring_2023.3+deb12u2_all.deb /tmp/keyring
-sudo bash make-base.sh --keyring /tmp/keyring/usr/share/keyrings/debian-archive-keyring.gpg
-```
+若宿主 keyring 太旧导致签名验证失败，先更新宿主的 Debian archive keyring，
+或为 `make-base.sh --keyring /绝对路径/keyring.gpg` 指定有效文件。
+统一构建可通过 `HISIELEC_DEBIAN_KEYRING` 设置同一文件，不关闭签名验证。
 
 ## 生成基础镜像
 
@@ -79,30 +73,19 @@ cd ~/histb/debian-for-hi3798
 HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-6.12" bash build.sh
 ```
 
-默认读取 SDK 6.12 快照：
+当前使用 SDK 公共包：
 
 ```text
-out/hi3798mv200_6.12/media-probe/kernel       # 内核构建目录（.config、System.map）
-out/hi3798mv200_6.12/final-boardtest/modules  # hi_* 模块快照（15 个）
-out/hi3798mv200_6.12/final-boardtest          # hi_kernel.bin 等烧录产物
+out/hi3798mv200_6.12/platform/bookworm/kernel-candidate/
 ```
 
-可用 `HISTB_612_KERNEL`、`HISTB_612_MODULES`、`HISTB_612_IMAGES` 指向新的快照。
-6.12 内核版本号为 `6.12.0-histb`（`CONFIG_LOCALVERSION="-histb"`），
-适配后模块位于镜像的 `/usr/lib/modules/6.12.0-histb/kernel/drivers/histb612/`。
-需要旧内核时使用 `bash build.sh --kernel-profile 4.4`，它读取
-`out/hi3798mv200/hi3798mv2dmo` 的 4.4 内核构建目录和 `image/emmc_image` 产物。
+公共包包含日期版本内核、模块、固件、bootloader 和启动参数。
+最终输出在工作区 `artifacts/images/debian/`，包括 `partitions/` 与
+`debian-mv200.img`；实际容量、版本和校验值见产物清单。
+配置、复用和自定义路径见 [工作区构建](../../docs/build.md)。
 
-最终产物位于 `~/histb/artifacts/debian/`，包含 Debian 独立 bootargs、HiTool 分区模板、
-`hi_kernel.bin` 和稀疏 rootfs 镜像。新基础镜像使用独立的提取树
-`~/histb/build/debian/rootfs-from-base/`。需要自定义的基础镜像路径时：
-
-```sh
-bash build.sh --image /绝对路径/新基础镜像.img --tree /绝对路径/单独提取树
-```
-
-`bash build.sh` 默认使用生成的基础镜像，`--from-base` 保留为兼容参数。
-成功后替换 Debian 烧录包目录；发布时保存独立版本快照。
+自定义原始 rootfs 时，直接使用 `python3 scripts/adapt_debian_rootfs.py --help`
+查看组件参数；这些低层参数不直接传给统一 `build.sh`。
 
 ## 验证边界
 

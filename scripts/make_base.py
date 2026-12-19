@@ -218,17 +218,29 @@ def build(args, config, foreign):
         return failed
 
     try:
-        command = bootstrap_command(config, args.keyring)
-        if foreign:
-            command.append("--foreign")
-        # Prevent maintainer scripts from starting host-visible services.
         root.mkdir()
+        if args.base:
+            # Extend the already adapted Debian system; never modify its image.
+            # A read-only loop mount preserves ownership, modes, and symlinks.
+            source_root = workspace / "base"
+            source_root.mkdir()
+            run("mount", "-o", "loop,ro,noload", args.base, source_root)
+            mounts.append(source_root)
+            run("cp", "-a", str(source_root) + "/.", root)
+            failed_mounts = detach_mounts()
+            if failed_mounts:
+                raise RuntimeError("could not unmount base: " + ", ".join(failed_mounts))
+        # Prevent maintainer scripts from starting host-visible services.
         write(root, "/usr/sbin/policy-rc.d", "#!/bin/sh\nexit 101\n", 0o755)
-        run(*command, config["suite"], root, config["mirror"])
+        if not args.base:
+            command = bootstrap_command(config, args.keyring)
+            if foreign:
+                command.append("--foreign")
+            run(*command, config["suite"], root, config["mirror"])
         if foreign:
             shutil.copy2(shutil.which("qemu-aarch64-static"), root / "usr/bin/qemu-aarch64-static")
         attach_mounts()
-        if foreign:
+        if foreign and not args.base:
             run("chroot", root, "/debootstrap/debootstrap", "--second-stage")
         # debootstrap releases the chroot's /proc and /dev when its second stage
         # finishes, so re-attach them before the remaining chroot work.
@@ -243,6 +255,9 @@ def build(args, config, foreign):
             run("chroot", root, "/usr/sbin/locale-gen", env=environment)
         run("chroot", root, "/bin/ln", "-sf", "/usr/share/zoneinfo/" + config["timezone"], "/etc/localtime")
         run("chroot", root, "/usr/bin/apt-get", "update", env=environment)
+        if args.base:
+            run("chroot", root, "/usr/bin/apt-get", "-y", "--no-install-recommends",
+                "-o", "Dpkg::Options::=--force-confold", "install", *config["packages"], env=environment)
         # Install security archive updates without importing a distribution kernel.
         run("chroot", root, "/usr/bin/apt-get", "-y", "--no-install-recommends",
             "-o", "Dpkg::Options::=--force-confold", "upgrade", env=environment)
@@ -277,6 +292,8 @@ def build(args, config, foreign):
         metadata = {"created_utc": datetime.now(timezone.utc).isoformat(), "profile": public_config(config),
                     "sha256": digest(image), "size_mib": args.size_mib,
                     "config_sha256": digest(args.config), "script_sha256": digest(Path(__file__))}
+        if args.base:
+            metadata["parent_sha256"] = digest(args.base)
         image.chmod(0o644)
         image.replace(args.output)
         args.output.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -300,6 +317,8 @@ def main():
     parser.add_argument("--config", type=Path, default=PROJECT / "configs/base/bookworm.json")
     parser.add_argument("--work-root", type=Path, default=Path(os.environ.get("HISTB_WORK_ROOT", PROJECT.parent)))
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--base", type=Path, help="extend an existing raw Debian ext4 image instead of bootstrapping again")
+    parser.add_argument("--replace", action="store_true", help="publish over an existing image only after a successful build")
     parser.add_argument("--keyring", type=Path, default=Path("/usr/share/keyrings/debian-archive-keyring.gpg"))
     parser.add_argument("--root-password-file", type=Path, help="single-line password file; never included in output metadata")
     parser.add_argument("--size-mib", type=int, default=500)
@@ -313,11 +332,15 @@ def main():
         config = load_config(args.config)
         args.output = (args.output or args.work_root / "artifacts/debian-base" /
                        f"{config['suite']}-arm64.img").resolve()
+        if args.base:
+            args.base = args.base.resolve()
+            if not args.base.is_file() or args.base == args.output:
+                raise ValueError("--base must be an existing image distinct from --output")
         if args.size_mib < 500:
             raise ValueError("use at least 500 MiB")
         if args.plan:
             print(json.dumps({"profile": public_config(config), "output": str(args.output),
-                              "size_mib": args.size_mib}, indent=2))
+                              "base": str(args.base) if args.base else None, "size_mib": args.size_mib}, indent=2))
             return
         errors, foreign = prerequisites(args.keyring)
         if errors:
@@ -333,7 +356,7 @@ def main():
                 print("Archive signatures and ARM64 package resolution: OK")
                 print(result.stdout)
             return
-        if args.output.exists():
+        if args.output.exists() and not args.replace:
             raise RuntimeError("output already exists; select a new --output: " + str(args.output))
         build(args, config, foreign)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
