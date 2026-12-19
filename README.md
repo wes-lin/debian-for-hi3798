@@ -14,7 +14,7 @@ bash build.sh --reuse-sdk --outputs partitions disk
 入口委托工作区 `scripts/build.py`，自动准备 SDK 和软件包基础系统。
 只有基础系统的软件包安装调用 sudo；编译、适配和打包由普通用户执行。
 宿主准备及单独制作基础镜像见 [from-packages.md](docs/from-packages.md)，
-统一配置见 [工作区构建](../docs/build.md)。
+统一配置见 [工作区构建](https://github.com/wes-lin/histb-workspace/blob/main/docs/build.md)。
 
 基础镜像默认为工作区 `artifacts/debian-base/bookworm-arm64.img`。
 `configs/base/bookworm.json` 管理软件源、安装包、主机名、时区及默认账户配置。
@@ -37,7 +37,7 @@ Android sparse 根镜像不是整盘镜像；零数据使用显式 FILL，避免
 
 6.12 内核、模块、固件、bootloader、启动参数及 Logo 显存保护来自同一个 SDK
 公共包，版本为 `6.12.0-YYYYMMDD`。必须按版本和校验值成套更新，详见
-[公共平台](../HiSTBLinuxV100R005C00SPC060-6.12/docs/common-platform.md)。
+[公共平台](https://github.com/wes-lin/HiSTBLinuxV100R005C00SPC060-6.12/blob/main/docs/common-platform.md)。
 
 ## 工程内容
 

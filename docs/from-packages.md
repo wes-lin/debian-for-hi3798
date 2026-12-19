@@ -82,7 +82,7 @@ out/hi3798mv200_6.12/platform/bookworm/kernel-candidate/
 公共包包含日期版本内核、模块、固件、bootloader 和启动参数。
 最终输出在工作区 `artifacts/images/debian/`，包括 `partitions/` 与
 `debian-mv200.img`；实际容量、版本和校验值见产物清单。
-配置、复用和自定义路径见 [工作区构建](../../docs/build.md)。
+配置、复用和自定义路径见 [工作区构建](https://github.com/wes-lin/histb-workspace/blob/main/docs/build.md)。
 
 自定义原始 rootfs 时，直接使用 `python3 scripts/adapt_debian_rootfs.py --help`
 查看组件参数；这些低层参数不直接传给统一 `build.sh`。
