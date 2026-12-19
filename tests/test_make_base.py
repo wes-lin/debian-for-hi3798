@@ -16,6 +16,20 @@ spec.loader.exec_module(base)
 
 
 class BaseConfigurationTests(unittest.TestCase):
+    def test_new_artifact_parents_are_owned_by_caller_without_changing_existing_dirs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            existing = Path(temporary)
+            output = existing / 'artifacts/debian-base'
+            owner = (base.os.getuid(), base.os.getgid())
+            with patch.object(base.os, 'chown', wraps=base.os.chown) as chown:
+                base.prepare_output_parent(output, owner)
+                self.assertEqual([call.args[0] for call in chown.call_args_list],
+                                 [existing / 'artifacts', output])
+                self.assertEqual((output.stat().st_uid, output.stat().st_gid), owner)
+                chown.reset_mock()
+                base.prepare_output_parent(output, owner)
+                chown.assert_not_called()
+
     def test_extending_base_mounts_parent_readonly_and_installs_extra_packages(self):
         """Exercise the extension path without root, mounts, APT or target execution."""
         with tempfile.TemporaryDirectory() as temporary:

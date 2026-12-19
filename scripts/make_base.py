@@ -39,6 +39,21 @@ def run(*args, **kwargs):
     return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
 
 
+def prepare_output_parent(path, owner):
+    """New artifact directories belong to the sudo caller, never the chroot."""
+    missing = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        cursor = cursor.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            continue
+        os.chown(directory, *owner)
+
+
 def public_config(config):
     """Return the profile without credentials for plans and metadata."""
     return {key: value for key, value in config.items() if key != "root_password"}
@@ -177,7 +192,9 @@ def build(args, config, foreign):
         raise ValueError("use --root-password-file for a noninteractive build")
     if not password or any(char in password for char in "\r\n\0"):
         raise ValueError("root password must be a nonempty single line")
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    owner = (int(os.environ.get("SUDO_UID", os.getuid())),
+             int(os.environ.get("SUDO_GID", os.getgid())))
+    prepare_output_parent(args.output.parent, owner)
     work = args.work_root / "build/debian-base"
     work.mkdir(parents=True, exist_ok=True)
     workspace = Path(tempfile.mkdtemp(prefix="bootstrap-", dir=work))
@@ -299,6 +316,9 @@ def build(args, config, foreign):
         args.output.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
         args.output.with_suffix(".packages.txt").write_text(packages)
         args.output.with_suffix(".sha256").write_text(metadata["sha256"] + "  " + args.output.name + "\n")
+        for artifact in (args.output, *(args.output.with_suffix(suffix)
+                                       for suffix in (".json", ".packages.txt", ".sha256"))):
+            os.chown(artifact, *owner)
         succeeded = True
         print("Base image:", args.output)
         print("SHA256:", metadata["sha256"])
