@@ -156,9 +156,13 @@ def debian_bootargs(text, kernel_profile="4.4"):
         )
     entries = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
     for key in ("bootargs", "bootargs_emmc", "bootargs_usb", "bootargs_tf"):
-        value = entries.get(key, "")
-        root = {"bootargs_usb": "root=/dev/sda2", "bootargs_tf": "root=/dev/mmcblk1p2"}.get(key, "root=/dev/mmcblk0p7")
-        layout = "blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),-(rootfs)"
+        # The 4.4 board template has no bootargs_tf key; only validate the
+        # entries the profile actually ships.
+        if key not in entries:
+            continue
+        value = entries[key]
+        root = {"bootargs_usb": "root=/dev/sda2", "bootargs_tf": "root=/dev/mmcblk1p2"}.get(key, "root=/dev/mmcblk0p8")
+        layout = "blkdevparts=mmcblk0:1M(boot),1M(bootargs),4M(baseparam),4M(pqparam),4M(logo),32M(kernel),4M(deviceinfo),-(rootfs)"
         if root not in value.split() or layout not in value.split():
             raise ValueError("Unexpected Debian root partition layout: " + key)
     if "0x7000 0x10000" not in entries.get("bootcmd", ""):
@@ -473,9 +477,13 @@ def main():
         # Permissions are explicit rather than inherited from the host checkout.
         rootfs = TEMPLATES / "rootfs"
         for required in ("usr/sbin/histb-resize-root", "usr/sbin/histb-mbr-grow",
-                         "usr/sbin/local-resize2fs.sh"):
+                         "usr/sbin/histb-deviceinfo", "usr/sbin/local-resize2fs.sh"):
             if not (rootfs / required).is_file():
                 raise SystemExit("resize helper missing from template rootfs: " + required)
+        for required in ("etc/systemd/system/histb-deviceinfo-mac.service",
+                         "usr/sbin/histb-deviceinfo-mac.sh"):
+            if not (rootfs / required).is_file():
+                raise SystemExit("deviceinfo MAC service missing from template rootfs: " + required)
         executable_dirs = {Path("usr/local/sbin"), Path("usr/sbin"), Path("etc/update-motd.d")}
         for source in sorted(rootfs.rglob("*")):
             if source.is_symlink():
@@ -497,7 +505,7 @@ def main():
         if any(line.split() and not line.lstrip().startswith("#") and len(line.split()) > 1
                and line.split()[1] == "/" for line in fstab.splitlines()):
             raise SystemExit("Existing root fstab entry requires explicit review")
-        put("etc/fstab", contents=fstab.rstrip() + "\n/dev/mmcblk0p7 / ext4 defaults,noatime 0 1\n")
+        put("etc/fstab", contents=fstab.rstrip() + "\n/dev/mmcblk0p8 / ext4 defaults,noatime 0 1\n")
         if image_exists("/etc/systemd/system/resize2fs.service"):
             put("usr/share/doc/hisilicon/resize2fs.service.original",
                 contents=image_text("/etc/systemd/system/resize2fs.service"))
@@ -505,6 +513,10 @@ def main():
             "etc/systemd/system/sysinit.target.wants/hisilicon-modules.service": "../hisilicon-modules.service",
             "etc/systemd/system/getty.target.wants/serial-getty@ttyAMA0.service": "/lib/systemd/system/serial-getty@.service",
             "etc/systemd/system/local-fs-pre.target.wants/resize2fs.service": "../resize2fs.service",
+            "etc/systemd/system/network-pre.target.wants/histb-deviceinfo-mac.service": "../histb-deviceinfo-mac.service",
+            # Nothing pulls network-pre.target at boot on ifupdown Debian, so
+            # the MAC unit is also linked into a real boot target.
+            "etc/systemd/system/multi-user.target.wants/histb-deviceinfo-mac.service": "../histb-deviceinfo-mac.service",
             "etc/systemd/system/multi-user.target.wants/removable-media-scan.service": "../removable-media-scan.service",
         }
         if args.overlay:
@@ -521,9 +533,11 @@ def main():
         manifest = {"source_image": str(original), "source_image_sha256": source_hash, "kernel_release": release,
                     "kernel_profile": profile["name"], "kernel_build": str(kernel_build),
                     "kernel_images": str(profile["kernel_images"]),
-                    "rootfs_start_mib": 46,
-                    "rootfs_partition_size": "remaining eMMC after 46 MiB; no others partition",
-                    "root_device": "/dev/mmcblk0p7", "modules": modules,
+                    "rootfs_start_mib": 50,
+                    "rootfs_partition_size": "remaining eMMC after 50 MiB; no others partition",
+                    "root_device": "/dev/mmcblk0p8",
+                    "deviceinfo_partition": "p7, 4 MiB at 46 MiB (512 KiB record, 0xFF padded)",
+                    "modules": modules,
                     "resize_service": "enabled; histb-resize-root grows the partition and ext4 on eMMC, TF card or USB",
                     "removable_media": {"root": "/mnt/media", "identity": "filesystem UUID",
                                         "startup_scan": "enabled", "hotplug": "udev + systemd device-bound service",
@@ -641,12 +655,25 @@ def main():
             name = "partitions/rootfs.ext4"
         else:
             sdk_images = BOARD / "image/emmc_image"
-            for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img"):
-                shutil.copyfile(sdk_images / image, output / image)
+            for image in ("fastboot.bin", "baseparam.img", "pq_param.bin", "logo.img",
+                          "deviceinfo.img"):
+                source = sdk_images / image
+                if not source.is_file():
+                    raise SystemExit("4.4 flash artifact missing: " + str(source)
+                                     + "; build the SDK prebuilts first")
+                shutil.copyfile(source, output / image)
+            if (output / "deviceinfo.img").stat().st_size != 512 * 1024:
+                raise SystemExit("deviceinfo.img must be 512 KiB: " + str(output / "deviceinfo.img"))
             shutil.copyfile(profile["kernel_images"] / "hi_kernel.bin", output / "hi_kernel.bin")
             (output / "emmc_bootargs.txt").write_text(bootargs)
             run("mkbootargs", "-s", "64", "-r", output / "emmc_bootargs.txt", "-o", output / "bootargs.bin")
             xml = (board_config / "emmc_partitions.xml").read_bytes()
+            # The template ships a p7 deviceinfo row at 46M; only the rootfs
+            # length and rootfs file name are rewritten for the adapted size.
+            if b'PartitionName="deviceinfo"' not in xml or b'Start="46M" Length="4M"' not in xml:
+                raise SystemExit("4.4 partition template lacks the p7 deviceinfo row")
+            if b'PartitionName="rootfs"' not in xml or b'Start="50M"' not in xml:
+                raise SystemExit("4.4 partition template rootfs must start at 50M")
             xml = xml.replace(b'Length="512M"', ('Length="%dM"' % size_mib).encode())
             xml = xml.replace(b"rootfs_debian_512M.ext4", name.encode())
             (output / "emmc_partitions.xml").write_bytes(xml)
@@ -662,7 +689,7 @@ def main():
             "Filesystem: e2fsck -fn passed before sparse encoding\n"
             "Sparse zero blocks: explicit FILL, no DONT_CARE\n"
             "Modules: matching AArch64 ELF and kernel vermagic\n"
-            "Rootfs image: %d MiB at 46 MiB, /dev/mmcblk0p7\n" % size_mib
+            "Rootfs image: %d MiB at 50 MiB, /dev/mmcblk0p8\n" % size_mib
             + "Runtime root partition: remaining eMMC; filesystem grows on first boot\n"
             + "Resize service: enabled; partition and ext4 growth on external media\n"
             + "Source image SHA256: " + source_hash + "\n"

@@ -1,0 +1,22 @@
+[Unit]
+Description=Apply the Hi3798MV200 eMMC deviceinfo MAC address before networking
+DefaultDependencies=no
+After=systemd-udevd.service systemd-udev-trigger.service local-fs.target
+Before=network-pre.target networking.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/histb-deviceinfo-mac.sh eth0
+TimeoutStartSec=30
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+# network-pre.target is only ordered by networking.service/ifup@, never pulled
+# on a stock ifupdown Debian, so the unit is also wanted by multi-user.target.
+# Wants=network-pre.target above keeps it in the pre-network chain; Before=
+# networking.service makes it run before DHCP starts.
+WantedBy=network-pre.target
+WantedBy=multi-user.target

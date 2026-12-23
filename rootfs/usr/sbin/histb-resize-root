@@ -5,7 +5,7 @@
 # each system keeps only a thin wrapper that calls this script.
 #
 # Behaviour by medium:
-#   eMMC   bootargs end with "-(rootfs)", so p7 already spans the device and
+#   eMMC   bootargs end with "-(rootfs)", so p8 already spans the device and
 #          this script only grows the filesystem (resize2fs).
 #   TF/USB the raw image carries a fixed DOS partition; the partition is grown
 #          to the medium end first (histb-mbr-grow updates the MBR and issues
@@ -131,7 +131,7 @@ if [ "$end" -ge $((dsize - 1)) ]; then
     log "partition already spans the medium"
 else
     if [ "$disk" = "mmcblk0" ]; then
-        # eMMC partitions are defined by blkdevparts, not a DOS table.  If p7
+        # eMMC partitions are defined by blkdevparts, not a DOS table.  If p8
         # did not span here, leave it alone rather than risk fastboot.bin.
         log "eMMC partition does not span the device; refusing to edit its MBR"
         exit 0
