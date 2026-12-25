@@ -32,8 +32,14 @@ bash build.sh --reuse-sdk --outputs partitions disk
 
 默认根文件系统容量由实际内容加余量推导，不固定为 512 MiB。
 整盘镜像为 p1 FAT32 `HISTBBOOT`、p2 ext4 `SYSTEM`，按 UUID 挂载根分区。
-首次启动通过公共 `histb-resize-root` 扩展根分区与文件系统到介质剩余容量。
-Android sparse 根镜像不是整盘镜像；零数据使用显式 FILL，避免烧录后残留旧内容。
+首次启动通过公共 `histb-resize-root` 扩展根分区与文件系统到介质剩余容量；
+该公共核心同时调用 `histb-system-switch restore`，从内部系统启动时恢复默认
+USB → TF → eMMC bootargs 顺序。Android sparse 根镜像不是整盘镜像；零数据使用
+显式 FILL，避免烧录后残留旧内容。
+
+与 HisiELEC、EmuELEC 共用 SDK 公共打包器注入的 `/usr/sbin/histb-system-switch`
+及两份 64 KiB bootargs 镜像（`/etc/histb-bootargs-auto.bin`、
+`/etc/histb-bootargs-force-emmc.bin`）；Debian 适配层不重复安装这些共享文件。
 
 6.12 内核、模块、固件、bootloader、启动参数及 Logo 显存保护来自同一个 SDK
 公共包，版本为 `6.12.0-YYYYMMDD`。必须按版本和校验值成套更新，详见
@@ -54,7 +60,9 @@ Android sparse 根镜像不是整盘镜像；零数据使用显式 FILL，避免
 ## 运行服务
 
 模块加载由 `hisilicon-modules.service` 管理；根文件系统扩容由 `resize2fs.service`
-调用公共核心。6.12 RTL8188FU 设备使用公共包中的 `rtl8xxxu.ko` 和匹配固件，
+调用 `local-resize2fs.sh`（保留历史入口名），实际执行公共核心
+`/usr/sbin/histb-resize-root`，同时负责一次性系统切换的默认 bootargs 恢复。
+6.12 RTL8188FU 设备使用公共包中的 `rtl8xxxu.ko` 和匹配固件，
 不需要调用旧 4.4 驱动编译目标。
 
 TF/USB 自动挂载由 `removable-media`、udev 规则及 systemd 服务提供：

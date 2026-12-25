@@ -11,7 +11,7 @@ Ubuntu/WSL：
 ```sh
 sudo apt-get update
 sudo apt-get install -y debootstrap qemu-user-static binfmt-support debian-archive-keyring e2fsprogs kmod
-cd ~/histb/debian-for-hi3798
+cd <workspace>/debian-for-hi3798
 bash make-base.sh --check
 bash make-base.sh --check-archive
 ```
@@ -45,17 +45,17 @@ root 密码来源优先级：`--root-password-file /绝对路径/密码文件` >
 无论来源如何，密码都不会写入日志、软件包清单、`--plan` 输出和构建元数据。
 需要 root 是因为 debootstrap、chroot 和文件 UID/GID 必须正确设置。
 
-默认生成：
+默认生成（以工作区根目录为 `HISTB_WORK_ROOT`）：
 
 ```text
-~/histb/artifacts/debian-base/bookworm-arm64.img
-~/histb/artifacts/debian-base/bookworm-arm64.json
-~/histb/artifacts/debian-base/bookworm-arm64.packages.txt
-~/histb/artifacts/debian-base/bookworm-arm64.sha256
+artifacts/debian-base/bookworm-arm64.img
+artifacts/debian-base/bookworm-arm64.json
+artifacts/debian-base/bookworm-arm64.packages.txt
+artifacts/debian-base/bookworm-arm64.sha256
 ```
 
-默认基础 ext4 为 500 MiB；`--size-mib` 可扩大容量。已有输出拒绝覆盖，可通过
-`--output` 指定新的文件名。旧版 `rootfs.img` 已删除；现有发布包快照仍可用于回退。
+默认基础 ext4 为 500 MiB（`--size-mib` 默认 500，最小 500）；`--size-mib` 可扩大容量。
+已有输出拒绝覆盖，可通过 `--output` 指定新的文件名，或用 `--replace` 在成功后覆盖。
 `HISTB_WORK_ROOT` 或 `--work-root` 可调整工作根目录；sudo 可能过滤环境变量，
 因此使用 sudo 时建议直接传 `--work-root`。
 
@@ -69,8 +69,8 @@ machine-id 也在设备上生成。基础镜像尚不包含 SDK 驱动和最终�
 基础镜像制作完成后，以普通用户执行：
 
 ```sh
-cd ~/histb/debian-for-hi3798
-HISTB_SDK_ROOT="$HOME/histb/HiSTBLinuxV100R005C00SPC060-6.12" bash build.sh
+cd <workspace>/debian-for-hi3798
+HISTB_SDK_ROOT="<workspace>/HiSTBLinuxV100R005C00SPC060-6.12" bash build.sh
 ```
 
 当前使用 SDK 公共包：
@@ -81,7 +81,10 @@ out/hi3798mv200_6.12/platform/bookworm/kernel-candidate/
 
 公共包包含日期版本内核、模块、固件、bootloader 和启动参数。
 最终输出在工作区 `artifacts/images/debian/`，包括 `partitions/` 与
-`debian-mv200.img`；实际容量、版本和校验值见产物清单。
+`debian-mv200.img`；分区包同时携带 `bootargs.bin`、`bootargs-force-emmc.bin`
+及对应 bootargs 文本；实际容量、版本和校验值见产物清单。
+`/usr/sbin/histb-resize-root`、`/usr/sbin/histb-system-switch` 与两份
+`/etc/histb-bootargs-*.bin` 由 SDK 公共打包器注入，不需要在 Debian 适配层重复安装。
 配置、复用和自定义路径见 [工作区构建](https://github.com/wes-lin/histb-workspace/blob/main/docs/build.md)。
 
 自定义原始 rootfs 时，直接使用 `python3 scripts/adapt_debian_rootfs.py --help`
