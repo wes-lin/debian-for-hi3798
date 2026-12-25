@@ -48,6 +48,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# --- one-shot boot-medium switch ---------------------------------------------
+# The shared one-shot switch writes the eMMC-only bootargs image (p2) before
+# rebooting from an external medium.  The system that then boots from internal
+# storage restores the default USB -> TF -> eMMC image here, during its normal
+# boot, so later reboots follow the normal order again.  This lives in the
+# shared resize core because every system (Debian, HisiELEC, EmuELEC and any
+# future image) runs it at boot; images without the switch helper skip it.
+if [ -x /usr/sbin/histb-system-switch ]; then
+    /usr/sbin/histb-system-switch restore || log "system switch restore failed"
+fi
+
 # --- locate the mounted root device -----------------------------------------
 root_from_cmdline() {
     [ -r /proc/cmdline ] || return 0
