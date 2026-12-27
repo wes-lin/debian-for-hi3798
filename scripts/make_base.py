@@ -172,7 +172,9 @@ WantedBy=multi-user.target
         write(root, "/etc/locale.gen", config["locale"] + " UTF-8\n")
     write(root, "/etc/default/locale", "LANG=" + config["locale"] + "\n")
     write(root, "/etc/timezone", config["timezone"] + "\n")
-    for relative in ("etc/banner.txt", "etc/update-motd.d/60-welcome", "usr/local/sbin/hisilicon-temperature"):
+    for relative in ("etc/banner.txt", "etc/update-motd.d/60-welcome",
+                     "usr/local/sbin/histb-welcome-info",
+                     "usr/local/sbin/hisilicon-temperature"):
         source = PROJECT / "rootfs" / relative
         write(root, relative, source.read_text(), 0o644 if relative.endswith("banner.txt") else 0o755)
 

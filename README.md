@@ -72,7 +72,10 @@ TF/USB 自动挂载由 `removable-media`、udev 规则及 systemd 服务提供�
 正常移除前先停止使用该卷，再停止对应 `removable-media@<设备名>.service`。
 
 登录信息由 `rootfs/etc/update-motd.d/60-welcome` 提供，显示系统、存储、
-网络和温度；温度工具优先读取 thermal/hwmon。Docker 的可选介质配置见
+网络和温度；板卡型号与启动器内嵌的 DDR reg 表列表由
+`rootfs/usr/local/sbin/histb-welcome-info` 读取设备树 model 和 eMMC p1 的
+fastboot 头部（默认 reg 位于 0x480，多 reg 列表指针位于 0x2FE0）。温度工具
+优先读取 thermal/hwmon。Docker 的可选介质配置见
 [extras/docker-media](extras/docker-media/README.md)。
 
 ## 校验

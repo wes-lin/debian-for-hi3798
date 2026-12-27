@@ -1,0 +1,71 @@
+#!/bin/sh
+# Report the board model and the DDR reg tables embedded in the eMMC fastboot.
+# Paths can be overridden so the parser is testable without a device.
+model_file=${HISTB_DEVICE_MODEL:-/proc/device-tree/model}
+fastboot_dev=${HISTB_FASTBOOT_DEV:-/dev/mmcblk0p1}
+regname_file=${HISTB_REGNAME_FILE:-/etc/regname}
+
+board=
+if [ -r "$model_file" ]; then
+    board=$(tr -d '\000' < "$model_file" 2>/dev/null)
+fi
+if [ -z "$board" ]; then
+    board=$(dmesg 2> /dev/null | grep "CPU: hi3798" | awk -F ':[ ]' '/CPU/{printf ($2)}')
+fi
+if [ -z "$board" ] && [ -r "$regname_file" ]; then
+    board=$(head -n 1 "$regname_file" 2>/dev/null)
+fi
+board=$(printf '%s' "$board" | sed -e 's/[[:space:]]*physical MMZ bring-up//' \
+    -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+
+module=
+if [ -r "$fastboot_dev" ]; then
+    # Default reg header at 0x480: 12-byte version, build date, reg file name.
+    default=$(dd if="$fastboot_dev" bs=1 skip=1152 count=96 2>/dev/null \
+        | tr '\000' '\n' | sed -n '3p')
+    names=$default
+    # Multi-reg header at 0x2FE0: flag, reg list offset, reg item size.  Only
+    # the declared list slots are read, never trailing bytes of the 1 MiB
+    # partition and never an empty slot as the end of the list: slot 3 is
+    # empty while slots 4 and 5 still hold reg tables.
+    set --
+    if command -v od >/dev/null 2>&1; then
+        header=$(dd if="$fastboot_dev" bs=1 skip=12256 count=12 2>/dev/null \
+            | od -An -tu1 2>/dev/null)
+    fi
+    set -- $header
+    if [ "$#" -eq 12 ]; then
+        flag=$(( $1 + $2 * 256 + $3 * 65536 + $4 * 16777216 ))
+        start=$(( $5 + $6 * 256 + $7 * 65536 + $8 * 16777216 ))
+        item=$(( $9 + ${10} * 256 + ${11} * 65536 + ${12} * 16777216 ))
+        if [ "$flag" != 0 ] && [ "$start" -gt 0 ] && [ "$start" -lt 1048576 ] \
+                && [ "$item" -gt 0 ] && [ "$item" -le 65536 ]; then
+            i=0
+            while [ "$i" -lt 8 ] && [ $((start + i * item)) -lt 1048576 ]; do
+                name=$(dd if="$fastboot_dev" bs=1 skip=$((start + i * item)) count=96 2>/dev/null \
+                    | tr '\000' '\n' | sed -n '3p')
+                case $name in
+                    *.reg) names="$names
+$name" ;;
+                esac
+                i=$((i + 1))
+            done
+        fi
+    fi
+    regs=
+    for word in $(printf '%s\n' "$names" | sed '/^$/d' | cut -d '_' -f1 | sort -u); do
+        short=${word#hi3798mv2}
+        regs=${regs:+$regs, }$short
+    done
+    if [ -n "$default" ]; then
+        id=${default%%_*}
+        spec=${default#*_*_}
+        spec=$(printf '%s' "${spec%.reg}" | tr '_' ' ')
+        module=$id
+        [ -n "$spec" ] && module="$module ($spec)"
+        [ -n "$regs" ] && module="$module | regs: $regs"
+    elif [ -n "$regs" ]; then
+        module=$regs
+    fi
+fi
+printf 'board=%s\nmodule=%s\n' "$board" "$module"
